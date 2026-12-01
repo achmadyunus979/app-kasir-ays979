@@ -222,6 +222,7 @@ export interface PurchaseOrderItem {
   productName: string;
   quantity: number;
   costPrice: number;
+  sellPrice?: number;
   subtotal: number;
 }
 

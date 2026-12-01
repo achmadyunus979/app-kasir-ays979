@@ -69,6 +69,7 @@ import {
   parseProductsSheetRows,
   parseSuppliersSheetRows,
 } from './sheetImportExport';
+import { applyPurchaseOrderItemToProduct } from './purchaseHelpers';
 import {
   buildAttendanceAnnouncementText,
   buildOnlineOrderAnnouncementText,
@@ -1635,6 +1636,37 @@ test('online receipt token and server payload sync web store slug and enabled st
   assert.equal(payload.wse, true);
 });
 
+test('applyPurchaseOrderItemToProduct updates stock, costPrice, sellPrice and base unit option', () => {
+  const baseProduct = createInitialMultiStoreState().storesById['store-1'].products[0];
+  assert.ok(baseProduct);
 
+  const updated = applyPurchaseOrderItemToProduct(baseProduct, {
+    productId: baseProduct.id,
+    productName: baseProduct.name,
+    quantity: 12,
+    costPrice: 14000,
+    sellPrice: 26000,
+    subtotal: 168000,
+  });
 
+  assert.equal(updated.stock, baseProduct.stock + 12);
+  assert.equal(updated.costPrice, 14000);
+  assert.equal(updated.sellPrice, 26000);
+  assert.equal(updated.units[0].sellPrice, 26000);
+  if (baseProduct.units.length > 1) {
+    assert.equal(updated.units[1].sellPrice, baseProduct.units[1].sellPrice);
+  }
 
+  const legacyPoUpdated = applyPurchaseOrderItemToProduct(baseProduct, {
+    productId: baseProduct.id,
+    productName: baseProduct.name,
+    quantity: 5,
+    costPrice: 12500,
+    subtotal: 62500,
+  });
+
+  assert.equal(legacyPoUpdated.stock, baseProduct.stock + 5);
+  assert.equal(legacyPoUpdated.costPrice, 12500);
+  assert.equal(legacyPoUpdated.sellPrice, baseProduct.sellPrice);
+  assert.equal(legacyPoUpdated.units[0].sellPrice, baseProduct.units[0].sellPrice);
+});

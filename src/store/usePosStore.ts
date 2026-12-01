@@ -65,6 +65,7 @@ import {
   updateOnlineOrderStatusOnServer,
 } from '../utils/onlineStore';
 import { getTransactionDebtInfo, publishOnlineReceipt } from '../utils/receiptExport';
+import { applyPurchaseOrderItemToProduct } from '../utils/purchaseHelpers';
 import type {
   ParsedCustomerInput,
   ParsedProductInput,
@@ -2402,7 +2403,7 @@ export function usePosStore() {
             createdBy: currentUser.fullName,
             createdAt: now,
           });
-          return { ...p, stock: nextStock, costPrice: it.costPrice };
+          return applyPurchaseOrderItemToProduct(p, it);
         });
       });
 
@@ -2428,7 +2429,7 @@ export function usePosStore() {
         stockMovements: [...newMovements, ...prev.stockMovements],
       };
     });
-    setToast(`PO ${poNumber} disimpan & stok bertambah`);
+    setToast(`PO ${poNumber} disimpan, stok & harga produk diperbarui`);
     if (state.settings.aiVoiceOperationalAlertsEnabled !== false) {
       void announcePosVoice(
         buildPurchaseOrderAnnouncementText(poNumber, supplier.name, items.length, totalAmount),

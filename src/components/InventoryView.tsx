@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ArrowRightLeft,
@@ -79,6 +79,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
   const [poProductId, setPoProductId] = useState<string>(products[0]?.id || '');
   const [poQty, setPoQty] = useState<string>('10');
   const [poCost, setPoCost] = useState<string>(String(products[0]?.costPrice || 0));
+  const [poSellPrice, setPoSellPrice] = useState<string>(String(products[0]?.sellPrice || 0));
   const [poDraftItems, setPoDraftItems] = useState<PurchaseOrderItem[]>([]);
   const [poNotes, setPoNotes] = useState('');
 
@@ -164,6 +165,16 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
     ? transferProductId
     : products[0]?.id || '';
 
+  const selectedPoProduct =
+    products.find((p) => p.id === effectivePoProductId) || products[0];
+
+  useEffect(() => {
+    if (selectedPoProduct) {
+      setPoCost(String(selectedPoProduct.costPrice));
+      setPoSellPrice(String(selectedPoProduct.sellPrice));
+    }
+  }, [selectedPoProduct?.id]);
+
   const selectedOpnameProduct =
     products.find((p) => p.id === effectiveOpnameProductId) || products[0];
 
@@ -171,7 +182,8 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
     const prod = products.find((p) => p.id === effectivePoProductId);
     const qty = Number(poQty);
     const cost = Number(poCost);
-    if (!prod || qty <= 0 || cost < 0) return;
+    const sell = Math.max(0, Math.round(Number(poSellPrice) || 0));
+    if (!prod || !Number.isFinite(qty) || qty <= 0 || !Number.isFinite(cost) || cost < 0) return;
 
     setPoDraftItems((prev) => {
       const existing = prev.find((i) => i.productId === prod.id);
@@ -182,6 +194,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                 ...i,
                 quantity: i.quantity + qty,
                 costPrice: cost,
+                sellPrice: sell,
                 subtotal: (i.quantity + qty) * cost,
               }
             : i
@@ -194,6 +207,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
           productName: prod.name,
           quantity: qty,
           costPrice: cost,
+          sellPrice: sell,
           subtotal: qty * cost,
         },
       ];
@@ -470,19 +484,22 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                   const nextId = e.target.value;
                   setPoProductId(nextId);
                   const found = products.find((p) => p.id === nextId);
-                  if (found) setPoCost(String(found.costPrice));
+                  if (found) {
+                    setPoCost(String(found.costPrice));
+                    setPoSellPrice(String(found.sellPrice));
+                  }
                 }}
                 className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm text-slate-900 dark:text-slate-100"
               >
                 {products.length === 0 && <option value="">Belum ada produk</option>}
                 {products.map((p) => (
                   <option key={p.id} value={p.id}>
-                    {p.name} ({p.baseUnit}) — Stok: {p.stock}
+                    {p.name} ({p.baseUnit}) — Stok: {p.stock} · Jual: {formatRupiah(p.sellPrice)}
                   </option>
                 ))}
               </select>
 
-              <div className="grid grid-cols-2 gap-2.5">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                 <div>
                   <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1">
                     Qty Beli
@@ -508,7 +525,47 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                     className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm font-mono text-slate-900 dark:text-slate-100"
                   />
                 </div>
+                <div>
+                  <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1">
+                    Harga Jual / Unit (Rp)
+                  </label>
+                  <input
+                    type="number"
+                    min="0"
+                    value={poSellPrice}
+                    onChange={(e) => setPoSellPrice(e.target.value)}
+                    className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm font-mono text-slate-900 dark:text-slate-100"
+                  />
+                </div>
               </div>
+
+              {selectedPoProduct && (() => {
+                const draftCost = Number(poCost) || 0;
+                const draftSell = Math.max(0, Math.round(Number(poSellPrice) || 0));
+                const unitMargin = draftSell - draftCost;
+                const sellChanged = draftSell !== selectedPoProduct.sellPrice;
+                return (
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] px-2.5 py-1.5 rounded-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                    <span className="text-slate-500 dark:text-slate-400">
+                      Jual saat ini: <strong className="font-mono text-slate-700 dark:text-slate-200">{formatRupiah(selectedPoProduct.sellPrice)}</strong>
+                      {sellChanged && (
+                        <span className="ml-1.5 text-teal-700 dark:text-teal-400 font-semibold">
+                          → {formatRupiah(draftSell)}
+                        </span>
+                      )}
+                    </span>
+                    <span
+                      className={`font-mono font-semibold ${
+                        unitMargin < 0
+                          ? 'text-red-600 dark:text-red-400'
+                          : 'text-emerald-700 dark:text-emerald-400'
+                      }`}
+                    >
+                      Laba/unit: {unitMargin >= 0 ? `+${formatRupiah(unitMargin)}` : formatRupiah(unitMargin)}
+                    </span>
+                  </div>
+                );
+              })()}
 
               <button
                 type="button"
@@ -526,26 +583,43 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                   Item Draft ({poDraftItems.length})
                 </p>
                 <div className="divide-y divide-slate-200 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-lg">
-                  {poDraftItems.map((it) => (
-                    <div key={it.productId} className="flex items-center justify-between px-3 py-2 text-xs">
-                      <div>
-                        <p className="font-semibold text-slate-800 dark:text-slate-100">{it.productName}</p>
-                        <p className="font-mono text-slate-500 dark:text-slate-400">
-                          {it.quantity} x {formatRupiah(it.costPrice)} = {formatRupiah(it.subtotal)}
-                        </p>
+                  {poDraftItems.map((it) => {
+                    const prod = products.find((p) => p.id === it.productId);
+                    const hasSellChange =
+                      typeof it.sellPrice === 'number' &&
+                      prod &&
+                      it.sellPrice !== prod.sellPrice;
+                    return (
+                      <div key={it.productId} className="flex items-center justify-between px-3 py-2 text-xs gap-2">
+                        <div className="min-w-0">
+                          <p className="font-semibold text-slate-800 dark:text-slate-100">{it.productName}</p>
+                          <p className="font-mono text-slate-500 dark:text-slate-400">
+                            Beli: {it.quantity} x {formatRupiah(it.costPrice)} = {formatRupiah(it.subtotal)}
+                          </p>
+                          {typeof it.sellPrice === 'number' && (
+                            <p className="font-mono text-[11px] text-teal-700 dark:text-teal-400">
+                              Harga Jual: {formatRupiah(it.sellPrice)}
+                              {hasSellChange && prod ? (
+                                <span className="ml-1.5 text-amber-600 dark:text-amber-400 font-semibold">
+                                  (Update dari {formatRupiah(prod.sellPrice)})
+                                </span>
+                              ) : null}
+                            </p>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setPoDraftItems((prev) => prev.filter((x) => x.productId !== it.productId))
+                          }
+                          aria-label={`Hapus ${it.productName} dari PO`}
+                          className="p-1 text-red-600 hover:bg-red-50 dark:hover:bg-red-950 rounded cursor-pointer shrink-0"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
                       </div>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setPoDraftItems((prev) => prev.filter((x) => x.productId !== it.productId))
-                        }
-                        aria-label={`Hapus ${it.productName} dari PO`}
-                        className="p-1 text-red-600 hover:bg-red-50 dark:hover:bg-red-950 rounded cursor-pointer"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
                 <div className="flex justify-between text-sm font-bold pt-1 text-slate-900 dark:text-slate-100">
                   <span>Total Pembelian</span>
@@ -574,7 +648,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
               disabled={poDraftItems.length === 0}
               className="w-full py-2.5 rounded-lg bg-teal-700 hover:bg-teal-800 text-white text-sm font-semibold disabled:opacity-50 cursor-pointer"
             >
-              Simpan PO & Tambah Stok Otomatis
+              Simpan PO, Tambah Stok &amp; Update Harga
             </button>
           </form>
 
@@ -612,9 +686,10 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                     </p>
                     <div className="text-xs text-slate-500 dark:text-slate-400 space-y-0.5 pt-1 border-t border-slate-100 dark:border-slate-800">
                       {po.items.map((it) => (
-                        <div key={it.productId} className="flex justify-between">
+                        <div key={it.productId} className="flex flex-wrap justify-between gap-2">
                           <span>
-                            {it.productName} ({it.quantity} unit)
+                            {it.productName} ({it.quantity} unit · Beli {formatRupiah(it.costPrice)}
+                            {typeof it.sellPrice === 'number' ? ` · Jual ${formatRupiah(it.sellPrice)}` : ''})
                           </span>
                           <span className="font-mono">{formatRupiah(it.subtotal)}</span>
                         </div>

@@ -152,11 +152,18 @@ const DATA_DIR = path.resolve(os.tmpdir(), 'ayspos-data');
 const RECEIPTS_FILE = path.resolve(DATA_DIR, 'receipts.json');
 const STOREFRONT_FILE = path.resolve(DATA_DIR, 'storefront.json');
 const ONLINE_ORDERS_FILE = path.resolve(DATA_DIR, 'online_orders.json');
+const PWA_ICON_FILE = path.resolve(DATA_DIR, 'pwa_icon.json');
 
-const KV_URL = (process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL || '').trim();
+const KV_URL = (
+  process.env.KV_REST_API_URL ||
+  process.env.UPSTASH_REDIS_REST_URL ||
+  process.env.STORAGE_REST_API_URL ||
+  ''
+).trim();
 const KV_TOKEN = (
   process.env.KV_REST_API_TOKEN ||
   process.env.UPSTASH_REDIS_REST_TOKEN ||
+  process.env.STORAGE_REST_API_TOKEN ||
   ''
 ).trim();
 const HAS_KV = Boolean(KV_URL && KV_TOKEN);
@@ -401,9 +408,19 @@ function createDefaultServerStorefront(slug: string): StoredStorefront {
   };
 }
 
+interface StoredPwaIconBundle {
+  iconId: string;
+  updatedAt: number;
+  icon192: string;
+  icon512: string;
+  maskable512: string;
+  apple180: string;
+}
+
 const receiptStore = new Map<string, StoredPublicReceipt>();
 const storefrontStore = new Map<string, StoredStorefront>();
 let onlineOrdersStore: StoredOnlineOrder[] = [];
+let pwaIconStore: StoredPwaIconBundle | null = null;
 let stateHydrated = false;
 
 async function ensureHydrated(): Promise<void> {
@@ -438,6 +455,13 @@ async function ensureHydrated(): Promise<void> {
   if (Array.isArray(ordersData)) {
     onlineOrdersStore = ordersData;
   }
+
+  const iconData =
+    (await kvGetJson<StoredPwaIconBundle>('ayspos:pwa_icon')) ??
+    readTmpJson<StoredPwaIconBundle>(PWA_ICON_FILE);
+  if (iconData && iconData.icon192 && iconData.icon512) {
+    pwaIconStore = iconData;
+  }
 }
 
 async function persistReceipts(): Promise<void> {
@@ -456,6 +480,12 @@ async function persistOnlineOrders(): Promise<void> {
   const items = onlineOrdersStore.slice(0, 500);
   writeTmpJson(ONLINE_ORDERS_FILE, items);
   await kvSetJson('ayspos:online_orders', items);
+}
+
+async function persistPwaIcon(bundle: StoredPwaIconBundle): Promise<void> {
+  pwaIconStore = bundle;
+  writeTmpJson(PWA_ICON_FILE, bundle);
+  await kvSetJson('ayspos:pwa_icon', bundle);
 }
 
 function validateAndSanitizeReceiptBody(body: unknown): StoredPublicReceipt | null {
@@ -1152,9 +1182,116 @@ app.patch('/api/storefront/:slug/orders/:orderId', async (req: Request, res: Res
   res.json({ ok: true, order: updated });
 });
 
-app.post('/api/pwa-icon', (_req: Request, res: Response) => {
-  // On Vercel Serverless, static files in dist/ are read-only at runtime
-  res.json({ ok: true, serverless: true });
+app.post('/api/pwa-icon', async (req: Request, res: Response) => {
+  await ensureHydrated();
+  const raw = (req.body || {}) as Record<string, unknown>;
+  const isValidPngDataUrl = (val: unknown): val is string =>
+    typeof val === 'string' &&
+    val.length <= 2_000_000 &&
+    /^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(val);
+
+  if (
+    !isValidPngDataUrl(raw.icon192) ||
+    !isValidPngDataUrl(raw.icon512) ||
+    !isValidPngDataUrl(raw.maskable512) ||
+    !isValidPngDataUrl(raw.apple180)
+  ) {
+    res.status(400).json({ ok: false, error: 'Format PNG ikon tidak valid' });
+    return;
+  }
+
+  const version = Date.now();
+  const iconId = typeof raw.iconId === 'string' ? raw.iconId.slice(0, 64) : 'custom';
+  await persistPwaIcon({
+    iconId,
+    updatedAt: version,
+    icon192: raw.icon192,
+    icon512: raw.icon512,
+    maskable512: raw.maskable512,
+    apple180: raw.apple180,
+  });
+
+  res.json({ ok: true, serverless: true, version });
+});
+
+app.get('/api/pwa-icon/:variant', async (req: Request, res: Response) => {
+  await ensureHydrated();
+  const variant = String(req.params.variant || '').trim();
+  const allowedStatic: Record<string, keyof StoredPwaIconBundle> = {
+    'pwa-192x192.png': 'icon192',
+    'pwa-512x512.png': 'icon512',
+    'pwa-maskable-512x512.png': 'maskable512',
+    'apple-touch-icon.png': 'apple180',
+  };
+  const field = allowedStatic[variant];
+  if (!field) {
+    res.status(404).send('Not found');
+    return;
+  }
+  const dataUrl = pwaIconStore ? pwaIconStore[field] : null;
+  if (typeof dataUrl !== 'string') {
+    res.redirect(302, `/${variant}`);
+    return;
+  }
+  const match = dataUrl.match(/^data:image\/png;base64,([A-Za-z0-9+/=]+)$/);
+  if (!match) {
+    res.redirect(302, `/${variant}`);
+    return;
+  }
+  const buf = Buffer.from(match[1], 'base64');
+  res.setHeader('Content-Type', 'image/png');
+  res.setHeader(
+    'Cache-Control',
+    req.query.v ? 'public, max-age=31536000, immutable' : 'no-cache, no-store, must-revalidate'
+  );
+  res.send(buf);
+});
+
+app.get('/api/manifest.webmanifest', async (_req: Request, res: Response) => {
+  await ensureHydrated();
+  const v = pwaIconStore?.updatedAt;
+  const icon192Url = v ? `/api/pwa-icon/pwa-192x192.png?v=${v}` : '/pwa-192x192.png';
+  const icon512Url = v ? `/api/pwa-icon/pwa-512x512.png?v=${v}` : '/pwa-512x512.png';
+  const maskable512Url = v
+    ? `/api/pwa-icon/pwa-maskable-512x512.png?v=${v}`
+    : '/pwa-maskable-512x512.png';
+
+  res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+  res.json({
+    id: '/',
+    name: 'AysPOS — Aplikasi Kasir POS & Toko Online',
+    short_name: 'AysPOS',
+    description:
+      'Aplikasi Kasir POS lengkap dengan manajemen stok, cetak struk thermal, absensi, dan toko online.',
+    theme_color: '#0f766e',
+    background_color: '#f8fafc',
+    display: 'standalone',
+    orientation: 'any',
+    start_url: '/',
+    scope: '/',
+    lang: 'id',
+    icons: [
+      {
+        src: icon192Url,
+        sizes: '192x192',
+        type: 'image/png',
+        purpose: 'any',
+      },
+      {
+        src: icon512Url,
+        sizes: '512x512',
+        type: 'image/png',
+        purpose: 'any',
+      },
+      {
+        src: maskable512Url,
+        sizes: '512x512',
+        type: 'image/png',
+        purpose: 'maskable',
+      },
+    ],
+  });
 });
 
 export default app;

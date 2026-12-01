@@ -1176,10 +1176,72 @@ async function startServer() {
         fs.writeFileSync(path.join(baseDir, 'pwa-maskable-512x512.png'), bufMaskable);
         fs.writeFileSync(path.join(baseDir, 'apple-touch-icon.png'), bufApple);
       }
-      res.json({ ok: true });
+      res.json({ ok: true, version: Date.now() });
     } catch {
       res.status(500).json({ ok: false, error: 'Gagal menyimpan ikon aplikasi' });
     }
+  });
+
+  app.get('/api/pwa-icon/:variant', (req: Request, res: Response) => {
+    const variant = String(req.params.variant || '').trim();
+    const allowed = new Set([
+      'pwa-192x192.png',
+      'pwa-512x512.png',
+      'pwa-maskable-512x512.png',
+      'apple-touch-icon.png',
+    ]);
+    if (!allowed.has(variant)) {
+      res.status(404).send('Not found');
+      return;
+    }
+    const pubFile = path.resolve(process.cwd(), 'public', variant);
+    if (fs.existsSync(pubFile)) {
+      res.setHeader('Content-Type', 'image/png');
+      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+      res.sendFile(pubFile);
+      return;
+    }
+    res.redirect(302, `/${variant}`);
+  });
+
+  app.get('/api/manifest.webmanifest', (_req: Request, res: Response) => {
+    const v = Date.now();
+    res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+    res.json({
+      id: '/',
+      name: 'AysPOS — Aplikasi Kasir POS & Toko Online',
+      short_name: 'AysPOS',
+      description:
+        'Aplikasi Kasir POS lengkap dengan manajemen stok, cetak struk thermal, absensi, dan toko online.',
+      theme_color: '#0f766e',
+      background_color: '#f8fafc',
+      display: 'standalone',
+      orientation: 'any',
+      start_url: '/',
+      scope: '/',
+      lang: 'id',
+      icons: [
+        {
+          src: `/api/pwa-icon/pwa-192x192.png?v=${v}`,
+          sizes: '192x192',
+          type: 'image/png',
+          purpose: 'any',
+        },
+        {
+          src: `/api/pwa-icon/pwa-512x512.png?v=${v}`,
+          sizes: '512x512',
+          type: 'image/png',
+          purpose: 'any',
+        },
+        {
+          src: `/api/pwa-icon/pwa-maskable-512x512.png?v=${v}`,
+          sizes: '512x512',
+          type: 'image/png',
+          purpose: 'maskable',
+        },
+      ],
+    });
   });
 
   if (process.env.NODE_ENV === 'production' && fs.existsSync(DIST_DIR)) {

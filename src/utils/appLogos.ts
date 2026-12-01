@@ -92,9 +92,22 @@ export function renderLogoToPngDataUrl(
   });
 }
 
+export function applyDomManifestUrl(version?: number): void {
+  if (typeof document === 'undefined') return;
+  let manifestEl = document.querySelector<HTMLLinkElement>('link[rel="manifest"]');
+  if (!manifestEl) {
+    manifestEl = document.createElement('link');
+    manifestEl.rel = 'manifest';
+    document.head.appendChild(manifestEl);
+  }
+  const v = version || Date.now();
+  manifestEl.href = `/api/manifest.webmanifest?v=${v}`;
+}
+
 export function applyDomAppIconUrls(
   icon192DataUrl: string,
-  apple180DataUrl: string
+  apple180DataUrl: string,
+  manifestVersion?: number
 ): void {
   if (typeof document === 'undefined') return;
   const setLinkHref = (rel: string, type: string | null, href: string) => {
@@ -109,7 +122,14 @@ export function applyDomAppIconUrls(
     el.href = href;
   };
   setLinkHref('icon', 'image/png', icon192DataUrl);
-  setLinkHref('apple-touch-icon', null, apple180DataUrl);
+  setLinkHref(
+    'apple-touch-icon',
+    null,
+    manifestVersion ? `/api/pwa-icon/apple-touch-icon.png?v=${manifestVersion}` : apple180DataUrl
+  );
+  if (manifestVersion) {
+    applyDomManifestUrl(manifestVersion);
+  }
 }
 
 export async function installAppLogoAsDeviceIcon(
@@ -122,17 +142,7 @@ export async function installAppLogoAsDeviceIcon(
   ]);
   const maskable512 = await renderLogoToPngDataUrl(option.imageSrc, 512, 0);
 
-  applyDomAppIconUrls(icon192, apple180);
-
-  try {
-    localStorage.setItem(
-      ACTIVE_APP_ICON_STORAGE_KEY,
-      JSON.stringify({ id: option.id, name: option.name })
-    );
-  } catch {
-    // ignore quota errors
-  }
-
+  let savedVersion: number | undefined;
   try {
     const resp = await fetch('/api/pwa-icon', {
       method: 'POST',
@@ -145,22 +155,35 @@ export async function installAppLogoAsDeviceIcon(
         apple180,
       }),
     });
-    if (!resp.ok) {
-      return {
-        ok: true,
-        message: `Ikon tab & shortcut "${option.name}" diterapkan di browser.`,
-      };
+    if (resp.ok) {
+      const data = (await resp.json().catch(() => ({}))) as { version?: number };
+      savedVersion = typeof data.version === 'number' ? data.version : Date.now();
     }
   } catch {
+    // fallback to browser-only tab icon
+  }
+
+  applyDomAppIconUrls(icon192, apple180, savedVersion);
+
+  try {
+    localStorage.setItem(
+      ACTIVE_APP_ICON_STORAGE_KEY,
+      JSON.stringify({ id: option.id, name: option.name, version: savedVersion })
+    );
+  } catch {
+    // ignore quota errors
+  }
+
+  if (!savedVersion) {
     return {
       ok: true,
-      message: `Ikon tab & shortcut "${option.name}" diterapkan di browser.`,
+      message: `Ikon tab "${option.name}" diterapkan di browser.`,
     };
   }
 
   return {
     ok: true,
-    message: `Logo "${option.name}" dipasang sebagai ikon aplikasi HP & Desktop Laptop!`,
+    message: `Logo "${option.name}" disimpan! Jika aplikasi sudah ter-install sebelumnya di HP/Laptop, hapus pintasan lama lalu Install/Tambahkan ke Layar Utama ulang agar ikon baru tampil.`,
   };
 }
 
@@ -169,14 +192,14 @@ export function restoreSavedDeviceAppIcon(): void {
   try {
     const raw = localStorage.getItem(ACTIVE_APP_ICON_STORAGE_KEY);
     if (!raw) return;
-    const parsed = JSON.parse(raw) as { id?: string };
+    const parsed = JSON.parse(raw) as { id?: string; version?: number };
     const matched = AYS979_APP_LOGOS.find((item) => item.id === parsed.id);
     if (!matched) return;
     void Promise.all([
       renderLogoToPngDataUrl(matched.imageSrc, 192, 0.2),
       renderLogoToPngDataUrl(matched.imageSrc, 180, 0),
     ]).then(([icon192, apple180]) => {
-      applyDomAppIconUrls(icon192, apple180);
+      applyDomAppIconUrls(icon192, apple180, parsed.version);
     });
   } catch {
     // ignore restore errors

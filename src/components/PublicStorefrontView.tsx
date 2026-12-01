@@ -30,7 +30,6 @@ import {
 import defaultHeroBanner from '../assets/images/storefront_hero_banner_1795701718278.jpg';
 import type { OnlineOrder, OnlineOrderItem, OnlineStoreTheme, Product, ProductUnitOption } from '../types/pos';
 import { formatNumber, formatRupiah } from '../utils/formatters';
-import { PWAInstallButton } from './PWAInstallButton';
 import {
   WEEKDAY_LABELS_ID,
   buildPaymentProofUrl,
@@ -743,7 +742,6 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({
                 Tutup Preview
               </button>
             )}
-            <PWAInstallButton variant="compact" appTitle={storefront.storeName} />
             <button
               type="button"
               onClick={() => setDrawerOpen(true)}

@@ -1,0 +1,15 @@
+/node_modules
+/dist
+/dev-dist
+/data
+/.aistudio
+/.playwright-cli
+/app
+/gradle
+/build.gradle.kts
+/settings.gradle.kts
+/gradle.properties
+/public/assets/aistudio
+/.env
+/.env.local
+/bun.lock

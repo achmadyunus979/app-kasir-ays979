@@ -1,0 +1,184 @@
+import logoEmerald from '../assets/images/ays979_logo_emerald_1795800193229.jpg';
+import logoNavyGold from '../assets/images/ays979_logo_navygold_1795800193962.jpg';
+import logoGlass from '../assets/images/ays979_logo_glass_1795800194593.jpg';
+import logoVibrant from '../assets/images/ays979_logo_vibrant_1795800195039.jpg';
+
+export interface AppLogoOption {
+  id: string;
+  name: string;
+  styleLabel: string;
+  description: string;
+  imageSrc: string;
+  badgeColor: string;
+}
+
+export const ACTIVE_APP_ICON_STORAGE_KEY = 'ayspos_active_app_icon_v1';
+
+export const AYS979_APP_LOGOS: AppLogoOption[] = [
+  {
+    id: 'emerald-a9',
+    name: 'Ays979 Emerald Fintech',
+    styleLabel: 'Modern Teal A9',
+    description: 'Monogram A9 putih bersih dengan gelombang tap kasir di gradasi teal zamrud.',
+    imageSrc: logoEmerald,
+    badgeColor: 'bg-teal-600 text-white',
+  },
+  {
+    id: 'navy-gold-979',
+    name: 'Ays979 Navy & Gold',
+    styleLabel: 'Eksekutif Premium',
+    description: 'Emblem heksagon emas metalik & mesin EDC dengan monogram 979 di latar navy gelap.',
+    imageSrc: logoNavyGold,
+    badgeColor: 'bg-slate-900 text-amber-400',
+  },
+  {
+    id: 'liquid-glass-a9',
+    name: 'Ays979 Liquid Glass',
+    styleLabel: 'Gaya Apple Glass',
+    description: 'Ikon terminal POS 3D efek kaca buram mengilap dengan lencana A9 cerah.',
+    imageSrc: logoGlass,
+    badgeColor: 'bg-cyan-600 text-white',
+  },
+  {
+    id: 'slate-store-a',
+    name: 'Ays979 Commerce Bolt',
+    styleLabel: 'Ritel & Barcode',
+    description: 'Siluet kanopi toko hijau & sorot barcode oranye membentuk huruf A modern.',
+    imageSrc: logoVibrant,
+    badgeColor: 'bg-emerald-600 text-white',
+  },
+];
+
+export function renderLogoToPngDataUrl(
+  imageSrc: string,
+  size: number,
+  roundedRatio = 0
+): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => {
+      const canvas = document.createElement('canvas');
+      canvas.width = size;
+      canvas.height = size;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        reject(new Error('Canvas tidak tersedia'));
+        return;
+      }
+
+      ctx.clearRect(0, 0, size, size);
+      if (roundedRatio > 0) {
+        const radius = Math.round(size * roundedRatio);
+        ctx.beginPath();
+        ctx.moveTo(radius, 0);
+        ctx.lineTo(size - radius, 0);
+        ctx.quadraticCurveTo(size, 0, size, radius);
+        ctx.lineTo(size, size - radius);
+        ctx.quadraticCurveTo(size, size, size - radius, size);
+        ctx.lineTo(radius, size);
+        ctx.quadraticCurveTo(0, size, 0, size - radius);
+        ctx.lineTo(0, radius);
+        ctx.quadraticCurveTo(0, 0, radius, 0);
+        ctx.closePath();
+        ctx.clip();
+      }
+
+      ctx.drawImage(img, 0, 0, size, size);
+      resolve(canvas.toDataURL('image/png'));
+    };
+    img.onerror = () => reject(new Error('Gagal memuat gambar logo'));
+    img.src = imageSrc;
+  });
+}
+
+export function applyDomAppIconUrls(
+  icon192DataUrl: string,
+  apple180DataUrl: string
+): void {
+  if (typeof document === 'undefined') return;
+  const setLinkHref = (rel: string, type: string | null, href: string) => {
+    let el = document.querySelector<HTMLLinkElement>(`link[rel="${rel}"]`);
+    if (!el) {
+      el = document.createElement('link');
+      el.rel = rel;
+      if (type) el.type = type;
+      document.head.appendChild(el);
+    }
+    if (type) el.type = type;
+    el.href = href;
+  };
+  setLinkHref('icon', 'image/png', icon192DataUrl);
+  setLinkHref('apple-touch-icon', null, apple180DataUrl);
+}
+
+export async function installAppLogoAsDeviceIcon(
+  option: AppLogoOption
+): Promise<{ ok: boolean; message: string }> {
+  const [icon192, icon512, apple180] = await Promise.all([
+    renderLogoToPngDataUrl(option.imageSrc, 192, 0.2),
+    renderLogoToPngDataUrl(option.imageSrc, 512, 0.2),
+    renderLogoToPngDataUrl(option.imageSrc, 180, 0),
+  ]);
+  const maskable512 = await renderLogoToPngDataUrl(option.imageSrc, 512, 0);
+
+  applyDomAppIconUrls(icon192, apple180);
+
+  try {
+    localStorage.setItem(
+      ACTIVE_APP_ICON_STORAGE_KEY,
+      JSON.stringify({ id: option.id, name: option.name })
+    );
+  } catch {
+    // ignore quota errors
+  }
+
+  try {
+    const resp = await fetch('/api/pwa-icon', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        iconId: option.id,
+        icon192,
+        icon512,
+        maskable512,
+        apple180,
+      }),
+    });
+    if (!resp.ok) {
+      return {
+        ok: true,
+        message: `Ikon tab & shortcut "${option.name}" diterapkan di browser.`,
+      };
+    }
+  } catch {
+    return {
+      ok: true,
+      message: `Ikon tab & shortcut "${option.name}" diterapkan di browser.`,
+    };
+  }
+
+  return {
+    ok: true,
+    message: `Logo "${option.name}" dipasang sebagai ikon aplikasi HP & Desktop Laptop!`,
+  };
+}
+
+export function restoreSavedDeviceAppIcon(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const raw = localStorage.getItem(ACTIVE_APP_ICON_STORAGE_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw) as { id?: string };
+    const matched = AYS979_APP_LOGOS.find((item) => item.id === parsed.id);
+    if (!matched) return;
+    void Promise.all([
+      renderLogoToPngDataUrl(matched.imageSrc, 192, 0.2),
+      renderLogoToPngDataUrl(matched.imageSrc, 180, 0),
+    ]).then(([icon192, apple180]) => {
+      applyDomAppIconUrls(icon192, apple180);
+    });
+  } catch {
+    // ignore restore errors
+  }
+}

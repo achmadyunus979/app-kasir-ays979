@@ -188,10 +188,10 @@ async function kvGetJson<T>(key: string): Promise<T | null> {
   }
 }
 
-async function kvSetJson(key: string, value: unknown): Promise<void> {
-  if (!HAS_KV) return;
+async function kvSetJson(key: string, value: unknown): Promise<boolean> {
+  if (!HAS_KV) return false;
   try {
-    await fetch(KV_URL, {
+    const res = await fetch(KV_URL, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${KV_TOKEN}`,
@@ -199,8 +199,9 @@ async function kvSetJson(key: string, value: unknown): Promise<void> {
       },
       body: JSON.stringify(['SET', key, JSON.stringify(value)]),
     });
+    return res.ok;
   } catch {
-    // non-fatal KV write error
+    return false;
   }
 }
 
@@ -457,8 +458,28 @@ async function ensureHydrated(): Promise<void> {
   }
 
   const iconData =
-    (await kvGetJson<StoredPwaIconBundle>('ayspos:pwa_icon')) ??
-    readTmpJson<StoredPwaIconBundle>(PWA_ICON_FILE);
+    (await (async (): Promise<StoredPwaIconBundle | null> => {
+      const meta = await kvGetJson<{ iconId?: string; updatedAt?: number }>('ayspos:pwa_icon:meta');
+      if (meta && typeof meta.updatedAt === 'number') {
+        const [icon192, icon512, maskable512, apple180] = await Promise.all([
+          kvGetJson<string>('ayspos:pwa_icon:192'),
+          kvGetJson<string>('ayspos:pwa_icon:512'),
+          kvGetJson<string>('ayspos:pwa_icon:maskable'),
+          kvGetJson<string>('ayspos:pwa_icon:apple'),
+        ]);
+        if (icon192 && icon512) {
+          return {
+            iconId: meta.iconId || 'custom',
+            updatedAt: meta.updatedAt,
+            icon192,
+            icon512,
+            maskable512: maskable512 || icon512,
+            apple180: apple180 || icon192,
+          };
+        }
+      }
+      return kvGetJson<StoredPwaIconBundle>('ayspos:pwa_icon');
+    })()) ?? readTmpJson<StoredPwaIconBundle>(PWA_ICON_FILE);
   if (iconData && iconData.icon192 && iconData.icon512) {
     pwaIconStore = iconData;
   }
@@ -482,10 +503,17 @@ async function persistOnlineOrders(): Promise<void> {
   await kvSetJson('ayspos:online_orders', items);
 }
 
-async function persistPwaIcon(bundle: StoredPwaIconBundle): Promise<void> {
+async function persistPwaIcon(bundle: StoredPwaIconBundle): Promise<boolean> {
   pwaIconStore = bundle;
   writeTmpJson(PWA_ICON_FILE, bundle);
-  await kvSetJson('ayspos:pwa_icon', bundle);
+  const results = await Promise.all([
+    kvSetJson('ayspos:pwa_icon:meta', { iconId: bundle.iconId, updatedAt: bundle.updatedAt }),
+    kvSetJson('ayspos:pwa_icon:192', bundle.icon192),
+    kvSetJson('ayspos:pwa_icon:512', bundle.icon512),
+    kvSetJson('ayspos:pwa_icon:maskable', bundle.maskable512),
+    kvSetJson('ayspos:pwa_icon:apple', bundle.apple180),
+  ]);
+  return results.every(Boolean);
 }
 
 function validateAndSanitizeReceiptBody(body: unknown): StoredPublicReceipt | null {
@@ -1202,7 +1230,7 @@ app.post('/api/pwa-icon', async (req: Request, res: Response) => {
 
   const version = Date.now();
   const iconId = typeof raw.iconId === 'string' ? raw.iconId.slice(0, 64) : 'custom';
-  await persistPwaIcon({
+  const kvSaved = await persistPwaIcon({
     iconId,
     updatedAt: version,
     icon192: raw.icon192,
@@ -1211,7 +1239,18 @@ app.post('/api/pwa-icon', async (req: Request, res: Response) => {
     apple180: raw.apple180,
   });
 
-  res.json({ ok: true, serverless: true, version });
+  res.json({ ok: true, serverless: true, version, kvSaved });
+});
+
+app.get('/api/pwa-icon/meta', async (_req: Request, res: Response) => {
+  await ensureHydrated();
+  res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+  res.json({
+    ok: true,
+    iconId: pwaIconStore?.iconId || null,
+    version: pwaIconStore?.updatedAt || null,
+    kv: HAS_KV,
+  });
 });
 
 app.get('/api/pwa-icon/:variant', async (req: Request, res: Response) => {

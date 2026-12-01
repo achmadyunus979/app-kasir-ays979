@@ -110,23 +110,29 @@ export function applyDomAppIconUrls(
   manifestVersion?: number
 ): void {
   if (typeof document === 'undefined') return;
-  const setLinkHref = (rel: string, type: string | null, href: string) => {
-    let el = document.querySelector<HTMLLinkElement>(`link[rel="${rel}"]`);
-    if (!el) {
-      el = document.createElement('link');
-      el.rel = rel;
-      if (type) el.type = type;
-      document.head.appendChild(el);
-    }
-    if (type) el.type = type;
-    el.href = href;
-  };
-  setLinkHref('icon', 'image/png', icon192DataUrl);
-  setLinkHref(
-    'apple-touch-icon',
-    null,
-    manifestVersion ? `/api/pwa-icon/apple-touch-icon.png?v=${manifestVersion}` : apple180DataUrl
-  );
+
+  // Remove all existing icon / shortcut icon links (including favicon.ico & icon.svg)
+  // so Chrome Desktop & Android always pick the updated icon.
+  document
+    .querySelectorAll<HTMLLinkElement>('link[rel="icon"], link[rel="shortcut icon"]')
+    .forEach((node) => node.remove());
+
+  const iconEl = document.createElement('link');
+  iconEl.rel = 'icon';
+  iconEl.type = 'image/png';
+  iconEl.href = icon192DataUrl;
+  document.head.appendChild(iconEl);
+
+  let appleEl = document.querySelector<HTMLLinkElement>('link[rel="apple-touch-icon"]');
+  if (!appleEl) {
+    appleEl = document.createElement('link');
+    appleEl.rel = 'apple-touch-icon';
+    document.head.appendChild(appleEl);
+  }
+  appleEl.href = manifestVersion
+    ? `/api/pwa-icon/apple-touch-icon.png?v=${manifestVersion}`
+    : apple180DataUrl;
+
   if (manifestVersion) {
     applyDomManifestUrl(manifestVersion);
   }
@@ -189,19 +195,46 @@ export async function installAppLogoAsDeviceIcon(
 
 export function restoreSavedDeviceAppIcon(): void {
   if (typeof window === 'undefined') return;
-  try {
-    const raw = localStorage.getItem(ACTIVE_APP_ICON_STORAGE_KEY);
-    if (!raw) return;
-    const parsed = JSON.parse(raw) as { id?: string; version?: number };
-    const matched = AYS979_APP_LOGOS.find((item) => item.id === parsed.id);
+  const applyByOptionId = (id?: string, version?: number) => {
+    const matched = AYS979_APP_LOGOS.find((item) => item.id === id);
     if (!matched) return;
     void Promise.all([
       renderLogoToPngDataUrl(matched.imageSrc, 192, 0.2),
       renderLogoToPngDataUrl(matched.imageSrc, 180, 0),
     ]).then(([icon192, apple180]) => {
-      applyDomAppIconUrls(icon192, apple180, parsed.version);
+      applyDomAppIconUrls(icon192, apple180, version);
     });
+  };
+
+  let localParsed: { id?: string; version?: number } | null = null;
+  try {
+    const raw = localStorage.getItem(ACTIVE_APP_ICON_STORAGE_KEY);
+    if (raw) {
+      localParsed = JSON.parse(raw) as { id?: string; version?: number };
+      applyByOptionId(localParsed.id, localParsed.version);
+    }
   } catch {
-    // ignore restore errors
+    // ignore local restore errors
   }
+
+  void fetch('/api/pwa-icon/meta', { cache: 'no-store' })
+    .then((r) => (r.ok ? r.json() : null))
+    .then((meta: { ok?: boolean; iconId?: string | null; version?: number | null } | null) => {
+      if (!meta?.ok || !meta.iconId || !meta.version) return;
+      if (localParsed?.id === meta.iconId && localParsed?.version === meta.version) return;
+      const matched = AYS979_APP_LOGOS.find((item) => item.id === meta.iconId);
+      if (!matched) return;
+      try {
+        localStorage.setItem(
+          ACTIVE_APP_ICON_STORAGE_KEY,
+          JSON.stringify({ id: matched.id, name: matched.name, version: meta.version })
+        );
+      } catch {
+        // ignore quota errors
+      }
+      applyByOptionId(matched.id, meta.version);
+    })
+    .catch(() => {
+      // offline/no-op
+    });
 }

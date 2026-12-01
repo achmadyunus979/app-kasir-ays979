@@ -19,46 +19,13 @@ export default defineConfig({
         'pwa-512x512.png',
         'pwa-maskable-512x512.png',
       ],
-      manifest: {
-        id: '/',
-        name: 'AysPOS — Aplikasi Kasir POS & Toko Online',
-        short_name: 'AysPOS',
-        description:
-          'Aplikasi Kasir POS lengkap dengan manajemen stok, cetak struk thermal, absensi, dan toko online.',
-        theme_color: '#0f766e',
-        background_color: '#f8fafc',
-        display: 'standalone',
-        orientation: 'any',
-        start_url: '/',
-        scope: '/',
-        lang: 'id',
-        icons: [
-          {
-            src: '/pwa-192x192.png',
-            sizes: '192x192',
-            type: 'image/png',
-            purpose: 'any',
-          },
-          {
-            src: '/pwa-512x512.png',
-            sizes: '512x512',
-            type: 'image/png',
-            purpose: 'any',
-          },
-          {
-            src: '/pwa-maskable-512x512.png',
-            sizes: '512x512',
-            type: 'image/png',
-            purpose: 'maskable',
-          },
-        ],
-      },
+      manifest: false,
       workbox: {
         globPatterns: ['**/*.{js,css,html,ico,png,svg,jpg,webp,woff,woff2}'],
         globIgnores: ['**/assets/aistudio/**'],
         maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
         navigateFallback: 'index.html',
-        navigateFallbackDenylist: [/^\/api\//],
+        navigateFallbackDenylist: [/^\/api\//, /^\/manifest\.webmanifest$/],
         cleanupOutdatedCaches: true,
         runtimeCaching: [
           {

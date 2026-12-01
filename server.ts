@@ -1182,6 +1182,11 @@ async function startServer() {
     }
   });
 
+  app.get('/api/pwa-icon/meta', (_req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+    res.json({ ok: true, iconId: null, version: null, kv: false });
+  });
+
   app.get('/api/pwa-icon/:variant', (req: Request, res: Response) => {
     const variant = String(req.params.variant || '').trim();
     const allowed = new Set([
@@ -1204,7 +1209,7 @@ async function startServer() {
     res.redirect(302, `/${variant}`);
   });
 
-  app.get('/api/manifest.webmanifest', (_req: Request, res: Response) => {
+  const handleDynamicManifest = (_req: Request, res: Response) => {
     const v = Date.now();
     res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
     res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
@@ -1242,7 +1247,10 @@ async function startServer() {
         },
       ],
     });
-  });
+  };
+
+  app.get('/api/manifest.webmanifest', handleDynamicManifest);
+  app.get('/manifest.webmanifest', handleDynamicManifest);
 
   if (process.env.NODE_ENV === 'production' && fs.existsSync(DIST_DIR)) {
     app.use(

@@ -20,6 +20,7 @@ import {
   Lock,
   LogIn,
   LogOut,
+  Mail,
   MapPin,
   MessageCircle,
   Moon,
@@ -112,6 +113,14 @@ import {
 } from '../utils/appLogos';
 import { ResetAppModal } from './ResetAppModal';
 import { useAppLanguage } from '../utils/i18n';
+import {
+  isValidSyncEmail,
+  normalizeSyncEmail,
+  sanitizeRoomCode,
+  type RoomAllowedEmailEntry,
+  type RoomLinkLocalInfo,
+  type RoomSyncMeta,
+} from '../utils/roomSync';
 
 interface SettingsViewProps {
   currentUser: User;
@@ -154,10 +163,32 @@ interface SettingsViewProps {
   onPreviewOnlineStore?: () => void;
   onLogout: () => void;
   onNotify: (msg: string) => void;
+  roomSync?: {
+    roomLink: RoomLinkLocalInfo | null;
+    roomMeta: RoomSyncMeta | null;
+    isRoomUnlocked: boolean;
+    serverRoomLockRequired: boolean;
+    kvAvailable: boolean;
+    lastSyncAt: number | null;
+    syncing: boolean;
+    error: string | null;
+  };
+  onConfigureRoomSync?: (payload: {
+    roomCode: string;
+    ownerEmail: string;
+    roomPassword?: string;
+    currentRoomPassword?: string;
+    allowedEmails: Array<{ email: string; label?: string }>;
+    enabled: boolean;
+  }) => Promise<{ ok: boolean; error?: string; meta?: RoomSyncMeta; kvSaved?: boolean }>;
+  onSyncRoomNow?: () => Promise<boolean>;
+  onDetachLocalRoom?: () => void;
+  openRoomSyncSignal?: number;
 }
 
 type SettingsSectionId =
   | 'ACCESS_CONTROL'
+  | 'ROOM_SYNC'
   | 'THEME'
   | 'AI_VOICE'
   | 'TAX_LOYALTY'
@@ -172,6 +203,7 @@ type SettingsSectionId =
 
 const ALL_SETTINGS_SECTION_IDS: SettingsSectionId[] = [
   'ACCESS_CONTROL',
+  'ROOM_SYNC',
   'THEME',
   'AI_VOICE',
   'TAX_LOYALTY',
@@ -284,6 +316,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onPreviewOnlineStore,
   onLogout,
   onNotify,
+  roomSync,
+  onConfigureRoomSync,
+  onSyncRoomNow,
+  onDetachLocalRoom,
+  openRoomSyncSignal,
 }) => {
   const { t } = useAppLanguage();
   const canEditStore = isDeveloper || currentUser.role === 'ADMIN' || currentUser.role === 'PEMILIK';
@@ -310,6 +347,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     });
   };
   const anySectionOpen = ALL_SETTINGS_SECTION_IDS.some((id) => Boolean(openSections[id]));
+
+  useEffect(() => {
+    if (openRoomSyncSignal && openRoomSyncSignal > 0) {
+      setOpenSections({ ROOM_SYNC: true });
+    }
+  }, [openRoomSyncSignal]);
   const [accessControlTab, setAccessControlTab] = useState<'ROLES' | 'USERS' | 'MENUS'>('ROLES');
   const [userRoleFilter, setUserRoleFilter] = useState<'ALL' | ConfigurableRole>('ALL');
 
@@ -460,6 +503,159 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [payProvider, setPayProvider] = useState('');
   const [payNumber, setPayNumber] = useState('');
   const [payHolder, setPayHolder] = useState('');
+
+  // Multi-Email Google Room Sync
+  const defaultRoomCode = sanitizeRoomCode(
+    roomSync?.roomMeta?.roomCode ||
+      roomSync?.roomLink?.roomCode ||
+      settings.onlineStoreSlug ||
+      settings.storeName
+  );
+  const [syncRoomCode, setSyncRoomCode] = useState<string>(defaultRoomCode);
+  const [syncOwnerEmail, setSyncOwnerEmail] = useState<string>(
+    roomSync?.roomMeta?.ownerEmail ||
+      roomSync?.roomLink?.ownerEmail ||
+      roomSync?.roomLink?.email ||
+      ''
+  );
+  const [syncEnabled, setSyncEnabled] = useState<boolean>(
+    roomSync?.roomMeta?.enabled ?? roomSync?.roomLink?.enabled ?? true
+  );
+  const [syncAllowedEmails, setSyncAllowedEmails] = useState<RoomAllowedEmailEntry[]>(
+    roomSync?.roomMeta?.allowedEmails || []
+  );
+  const [syncNewEmail, setSyncNewEmail] = useState('');
+  const [syncNewEmailLabel, setSyncNewEmailLabel] = useState('');
+  const [syncNewRoomPass, setSyncNewRoomPass] = useState('');
+  const [syncCurrentRoomPass, setSyncCurrentRoomPass] = useState('');
+  const [syncSaveFeedback, setSyncSaveFeedback] = useState<{
+    ok: boolean;
+    text: string;
+  } | null>(null);
+  const [copiedRoomInvite, setCopiedRoomInvite] = useState(false);
+
+  useEffect(() => {
+    if (roomSync?.roomMeta) {
+      setSyncRoomCode(roomSync.roomMeta.roomCode);
+      setSyncOwnerEmail(roomSync.roomMeta.ownerEmail);
+      setSyncEnabled(roomSync.roomMeta.enabled);
+      setSyncAllowedEmails(roomSync.roomMeta.allowedEmails);
+    } else if (roomSync?.roomLink) {
+      setSyncRoomCode(roomSync.roomLink.roomCode);
+      if (roomSync.roomLink.ownerEmail || roomSync.roomLink.email) {
+        setSyncOwnerEmail(roomSync.roomLink.ownerEmail || roomSync.roomLink.email);
+      }
+      setSyncEnabled(roomSync.roomLink.enabled);
+    }
+  }, [
+    roomSync?.roomMeta?.roomCode,
+    roomSync?.roomMeta?.ownerEmail,
+    roomSync?.roomMeta?.enabled,
+    roomSync?.roomMeta?.revision,
+    roomSync?.roomLink?.roomCode,
+  ]);
+
+  const handleAddAllowedGoogleEmail = () => {
+    const email = normalizeSyncEmail(syncNewEmail);
+    const owner = normalizeSyncEmail(syncOwnerEmail);
+    if (!isValidSyncEmail(email)) {
+      setSyncSaveFeedback({
+        ok: false,
+        text: 'Format email Google tidak valid (contoh: kasir@gmail.com).',
+      });
+      return;
+    }
+    if (email === owner) {
+      setSyncSaveFeedback({
+        ok: false,
+        text: 'Email pemilik utama sudah otomatis memiliki akses penuh.',
+      });
+      return;
+    }
+    setSyncAllowedEmails((prev) => {
+      if (prev.some((e) => normalizeSyncEmail(e.email) === email)) {
+        return prev;
+      }
+      return [
+        ...prev,
+        {
+          email,
+          ...(syncNewEmailLabel.trim() ? { label: syncNewEmailLabel.trim().slice(0, 40) } : {}),
+          addedAt: Date.now(),
+        },
+      ];
+    });
+    setSyncNewEmail('');
+    setSyncNewEmailLabel('');
+    setSyncSaveFeedback(null);
+  };
+
+  const handleSaveRoomSyncConfig = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onConfigureRoomSync) return;
+    setSyncSaveFeedback(null);
+    const owner = normalizeSyncEmail(syncOwnerEmail);
+    if (!isValidSyncEmail(owner)) {
+      setSyncSaveFeedback({
+        ok: false,
+        text: 'Masukkan email Google Pemilik / Admin utama yang valid.',
+      });
+      return;
+    }
+    const res = await onConfigureRoomSync({
+      roomCode: sanitizeRoomCode(syncRoomCode),
+      ownerEmail: owner,
+      ...(syncNewRoomPass.trim() ? { roomPassword: syncNewRoomPass.trim() } : {}),
+      ...(syncCurrentRoomPass.trim() ? { currentRoomPassword: syncCurrentRoomPass.trim() } : {}),
+      allowedEmails: syncAllowedEmails.map((entry) => ({
+        email: entry.email,
+        label: entry.label,
+      })),
+      enabled: syncEnabled,
+    });
+    if (!res.ok) {
+      setSyncSaveFeedback({
+        ok: false,
+        text: res.error || 'Gagal menyimpan pengaturan sinkronisasi room.',
+      });
+      return;
+    }
+    setSyncNewRoomPass('');
+    setSyncCurrentRoomPass('');
+    setSyncSaveFeedback({
+      ok: true,
+      text: res.meta?.enabled
+        ? `Room "${res.meta.roomCode}" aktif (${res.meta.allowedEmails.length} email terdaftar). Data otomatis sinkron ke perangkat lain.`
+        : `Kunci & sinkronisasi Room "${res.meta?.roomCode}" dinonaktifkan.`,
+    });
+  };
+
+  const handleCopyRoomInviteInfo = async () => {
+    const code = sanitizeRoomCode(syncRoomCode);
+    const emailsText =
+      syncAllowedEmails.length > 0
+        ? syncAllowedEmails.map((e) => `- ${e.email}${e.label ? ` (${e.label})` : ''}`).join('\n')
+        : `- ${normalizeSyncEmail(syncOwnerEmail)}`;
+    const appOrigin = typeof window !== 'undefined' ? window.location.origin : '';
+    const snippet = [
+      `Akses Room Kasir AysPOS (${settings.storeName})`,
+      appOrigin ? `Link Aplikasi: ${appOrigin}` : '',
+      `Kode Room: ${code}`,
+      `Email Google Terdaftar:`,
+      emailsText,
+      `Sandi Khusus Room: (minta langsung ke Admin/Pemilik)`,
+    ]
+      .filter(Boolean)
+      .join('\n');
+    try {
+      await navigator.clipboard.writeText(snippet);
+      setCopiedRoomInvite(true);
+      onNotify('Info akses room berhasil disalin');
+      setTimeout(() => setCopiedRoomInvite(false), 2000);
+    } catch {
+      onNotify('Gagal menyalin ke clipboard');
+    }
+  };
 
   // Ays979PosPro App Icon Gallery
   const [activeAppIconId, setActiveAppIconId] = useState<string>(() => {
@@ -1541,6 +1737,285 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </div>
             )}
             </div>
+          </SettingsAccordionCard>
+        )}
+
+        {/* 1B. SINKRONISASI ANTAR EMAIL GOOGLE & SANDI ROOM */}
+        {canEditStore && (
+          <SettingsAccordionCard
+            isOpen={Boolean(openSections.ROOM_SYNC)}
+            onToggle={() => toggleSection('ROOM_SYNC')}
+            icon={<Mail className="w-4 h-4 text-teal-700 dark:text-teal-400" />}
+            title={t(
+              'Sinkronisasi Antar Email Google (Multi-Perangkat)',
+              'Google Email Multi-Device Sync'
+            )}
+            subtitle={t(
+              'Akses Pemilik & Admin: tambahkan email Google perangkat lain agar sinkron real-time & wajib sandi room saat login',
+              'Owner & Admin access: authorize other Google emails to sync store data in real-time behind a store room password'
+            )}
+            badge={
+              roomSync?.isRoomUnlocked && roomSync.roomMeta?.enabled
+                ? `${roomSync.roomMeta.roomCode} · ${roomSync.roomMeta.allowedEmails.length} Email`
+                : t('Pemilik & Admin · Belum Aktif', 'Owner & Admin · Not Active')
+            }
+            borderClass="border-teal-200 dark:border-teal-900"
+          >
+            <form onSubmit={handleSaveRoomSyncConfig} className="space-y-4">
+              <div className="rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="space-y-0.5 text-xs">
+                  <p className="font-bold text-slate-900 dark:text-slate-100">
+                    {roomSync?.isRoomUnlocked && roomSync.roomMeta?.enabled
+                      ? `Room Aktif: ${roomSync.roomMeta.roomCode}`
+                      : 'Aktifkan Room Sinkronisasi Cloud'}
+                  </p>
+                  <p className="text-slate-500 dark:text-slate-400">
+                    {roomSync?.lastSyncAt
+                      ? `Terakhir sinkron: ${formatDateTime(roomSync.lastSyncAt)}`
+                      : 'Data produk, stok, transaksi, PO, pelanggan & absensi disinkronkan otomatis antar HP yang terhubung.'}
+                  </p>
+                  {!roomSync?.kvAvailable && (
+                    <p className="text-amber-600 dark:text-amber-400 font-medium">
+                      Catatan: Upstash Redis di Vercel belum aktif; sinkronisasi memakai memori sementara server.
+                    </p>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  {roomSync?.isRoomUnlocked && onSyncRoomNow && (
+                    <button
+                      type="button"
+                      disabled={roomSync.syncing}
+                      onClick={async () => {
+                        const ok = await onSyncRoomNow();
+                        onNotify(ok ? 'Data berhasil disinkronkan sekarang' : 'Gagal menyinkronkan data');
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-teal-700 hover:bg-teal-800 text-white text-xs font-semibold cursor-pointer disabled:opacity-60"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${roomSync.syncing ? 'animate-spin' : ''}`} />
+                      <span>{roomSync.syncing ? 'Menyinkronkan...' : 'Sinkronkan Sekarang'}</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={handleCopyRoomInviteInfo}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                  >
+                    {copiedRoomInvite ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                    <span>{copiedRoomInvite ? 'Tersalin' : 'Salin Info Staf'}</span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Kode Room / Toko
+                  </label>
+                  <input
+                    type="text"
+                    value={syncRoomCode}
+                    onChange={(e) => setSyncRoomCode(e.target.value)}
+                    placeholder="toko-ayspos"
+                    required
+                    className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm font-mono text-slate-900 dark:text-slate-100"
+                  />
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+                    Dipakai HP Admin/Kasir lain bersama email Google mereka untuk masuk room ini.
+                  </p>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Email Google Pemilik / Admin Utama
+                  </label>
+                  <input
+                    type="email"
+                    value={syncOwnerEmail}
+                    onChange={(e) => setSyncOwnerEmail(e.target.value)}
+                    placeholder="achmadyunus979@gmail.com"
+                    required
+                    className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm text-slate-900 dark:text-slate-100"
+                  />
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+                    Hanya email Pemilik Utama (atau pemegang sandi room) yang dapat menambah/menghapus akses email.
+                  </p>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    {roomSync?.roomMeta
+                      ? 'Sandi Khusus Room Baru (Opsional jika ingin ganti)'
+                      : 'Sandi Khusus Masuk Room / Toko (Min. 6 Karakter)'}
+                  </label>
+                  <input
+                    type="password"
+                    value={syncNewRoomPass}
+                    onChange={(e) => setSyncNewRoomPass(e.target.value)}
+                    placeholder={
+                      roomSync?.roomMeta
+                        ? 'Kosongkan jika tetap pakai sandi lama'
+                        : 'Buat sandi khusus room toko...'
+                    }
+                    minLength={roomSync?.roomMeta ? undefined : 6}
+                    required={!roomSync?.roomMeta}
+                    className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm text-slate-900 dark:text-slate-100"
+                  />
+                </div>
+
+                {(!roomSync?.isRoomUnlocked ||
+                  (roomSync?.roomMeta &&
+                    normalizeSyncEmail(roomSync.roomLink?.email) !==
+                      normalizeSyncEmail(roomSync.roomMeta.ownerEmail))) && (
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                      Verifikasi Sandi Room Saat Ini (Jika room sudah terdaftar)
+                    </label>
+                    <input
+                      type="password"
+                      value={syncCurrentRoomPass}
+                      onChange={(e) => setSyncCurrentRoomPass(e.target.value)}
+                      placeholder="Masukkan sandi room saat ini..."
+                      className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm text-slate-900 dark:text-slate-100"
+                    />
+                  </div>
+                )}
+              </div>
+
+              {/* Daftar Email Google Terdaftar */}
+              <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-3.5 space-y-3 bg-slate-50/70 dark:bg-slate-950/60">
+                <div>
+                  <p className="text-xs font-bold text-slate-800 dark:text-slate-100">
+                    Daftar Email Google Lain yang Diizinkan (HP Pemilik / Admin / Kasir)
+                  </p>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Tambahkan email Google perangkat lain agar bisa membuka &amp; menyinkronkan data toko ini setelah memasukkan Sandi Khusus Room.
+                  </p>
+                </div>
+
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <input
+                    type="email"
+                    value={syncNewEmail}
+                    onChange={(e) => setSyncNewEmail(e.target.value)}
+                    placeholder="Email Google lain (mis. kasir.toko@gmail.com)"
+                    className="flex-1 px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs text-slate-900 dark:text-slate-100"
+                  />
+                  <input
+                    type="text"
+                    value={syncNewEmailLabel}
+                    onChange={(e) => setSyncNewEmailLabel(e.target.value)}
+                    placeholder="Label (mis. HP Kasir 1)"
+                    className="sm:w-44 px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs text-slate-900 dark:text-slate-100"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleAddAllowedGoogleEmail}
+                    className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg border border-teal-600 text-teal-700 dark:text-teal-400 hover:bg-teal-50 dark:hover:bg-teal-950/40 text-xs font-semibold cursor-pointer whitespace-nowrap"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>Tambah Email</span>
+                  </button>
+                </div>
+
+                <div className="divide-y divide-slate-200 dark:divide-slate-800 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
+                  {syncAllowedEmails.filter(
+                    (e) => normalizeSyncEmail(e.email) !== normalizeSyncEmail(syncOwnerEmail)
+                  ).length === 0 ? (
+                    <p className="px-3 py-2.5 text-xs text-slate-500 dark:text-slate-400">
+                      Belum ada email tambahan selain Pemilik Utama.
+                    </p>
+                  ) : (
+                    syncAllowedEmails
+                      .filter(
+                        (e) => normalizeSyncEmail(e.email) !== normalizeSyncEmail(syncOwnerEmail)
+                      )
+                      .map((entry) => (
+                        <div
+                          key={entry.email}
+                          className="flex items-center justify-between gap-2 px-3 py-2 text-xs"
+                        >
+                          <div className="min-w-0">
+                            <p className="font-semibold text-slate-800 dark:text-slate-100 truncate">
+                              {entry.email}
+                            </p>
+                            {entry.label && (
+                              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                                {entry.label}
+                              </p>
+                            )}
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setSyncAllowedEmails((prev) =>
+                                prev.filter((item) => item.email !== entry.email)
+                              )
+                            }
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded text-red-600 hover:bg-red-50 dark:hover:bg-red-950/50 text-[11px] font-semibold cursor-pointer shrink-0"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            <span>Cabut Akses</span>
+                          </button>
+                        </div>
+                      ))
+                  )}
+                </div>
+              </div>
+
+              <label className="flex items-center justify-between gap-3 rounded-lg border border-slate-200 dark:border-slate-800 px-3.5 py-2.5 cursor-pointer bg-slate-50 dark:bg-slate-950">
+                <div>
+                  <p className="text-xs font-bold text-slate-800 dark:text-slate-100">
+                    Wajibkan Sandi Room Saat Login &amp; Aktifkan Sinkronisasi Real-Time
+                  </p>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Jika aktif, siapa pun (termasuk Pemilik / Admin / Kasir di perangkat baru) harus memasukkan Email Google terdaftar &amp; Sandi Khusus Room untuk membuka dan menyinkronkan data.
+                  </p>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={syncEnabled}
+                  onChange={(e) => setSyncEnabled(e.target.checked)}
+                  className="w-4 h-4 accent-teal-700 shrink-0"
+                />
+              </label>
+
+              {syncSaveFeedback && (
+                <div
+                  className={`rounded-lg px-3 py-2 text-xs font-medium border ${
+                    syncSaveFeedback.ok
+                      ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-900'
+                      : 'bg-red-50 dark:bg-red-950/50 text-red-700 dark:text-red-300 border-red-200 dark:border-red-900'
+                  }`}
+                >
+                  {syncSaveFeedback.text}
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <button
+                  type="submit"
+                  disabled={Boolean(roomSync?.syncing)}
+                  className="px-4 py-2 rounded-lg bg-teal-700 hover:bg-teal-800 text-white text-xs font-semibold cursor-pointer disabled:opacity-60"
+                >
+                  {roomSync?.syncing
+                    ? 'Menyimpan & Menyinkronkan...'
+                    : 'Simpan Pengaturan Room & Sinkronkan'}
+                </button>
+
+                {roomSync?.roomLink && onDetachLocalRoom && (
+                  <button
+                    type="button"
+                    onClick={onDetachLocalRoom}
+                    className="px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                  >
+                    Lepas Tautan Perangkat Ini
+                  </button>
+                )}
+              </div>
+            </form>
           </SettingsAccordionCard>
         )}
 

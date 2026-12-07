@@ -99,6 +99,13 @@ import {
   normalizeAppLanguage,
   translateText,
 } from './i18nHelpers';
+import {
+  compactRootStateForCloudSync,
+  isValidSyncEmail,
+  mergeMultiStoreRootState,
+  normalizeSyncEmail,
+  sanitizeRoomCode,
+} from './roomSync';
 import type {
   AttendanceConfig,
   AttendanceRecord,
@@ -1670,3 +1677,67 @@ test('applyPurchaseOrderItemToProduct updates stock, costPrice, sellPrice and ba
   assert.equal(legacyPoUpdated.sellPrice, baseProduct.sellPrice);
   assert.equal(legacyPoUpdated.units[0].sellPrice, baseProduct.units[0].sellPrice);
 });
+
+test('roomSync sanitizes room codes/emails, compacts oversized base64 images, and merges offline changes cleanly', () => {
+  assert.equal(sanitizeRoomCode('  Toko Berkah Jaya!! '), 'toko-berkah-jaya');
+  assert.equal(sanitizeRoomCode(''), 'toko-ayspos');
+  assert.equal(normalizeSyncEmail('  Kasir.Satu@GMAIL.com '), 'kasir.satu@gmail.com');
+  assert.equal(isValidSyncEmail('kasir.satu@gmail.com'), true);
+  assert.equal(isValidSyncEmail('bukan-email'), false);
+
+  const rootA = createInitialMultiStoreState();
+  const rootB = createInitialMultiStoreState();
+
+  const largePhoto = `data:image/jpeg;base64,${'A'.repeat(60_000)}`;
+  const compacted = compactRootStateForCloudSync(
+    {
+      ...rootA,
+      storesById: {
+        ...rootA.storesById,
+        'store-1': {
+          ...rootA.storesById['store-1'],
+          products: rootA.storesById['store-1'].products.map((p, idx) =>
+            idx === 0 ? { ...p, photoUrl: largePhoto } : p
+          ),
+        },
+      },
+    },
+    10_000
+  );
+  assert.equal(compacted.storesById['store-1'].products[0].photoUrl, undefined);
+  assert.equal(
+    compacted.storesById['store-1'].products.length,
+    rootA.storesById['store-1'].products.length
+  );
+
+  // Device A records tx-remote, Device B records tx-local concurrently
+  const txRemote: Transaction = { ...sampleTx, id: 'tx-remote', invoiceNumber: 'INV-R-001' };
+  const txLocal: Transaction = { ...sampleTx, id: 'tx-local', invoiceNumber: 'INV-L-002' };
+
+  const remoteRoot = {
+    ...rootA,
+    storesById: {
+      ...rootA.storesById,
+      'store-1': {
+        ...rootA.storesById['store-1'],
+        transactions: [txRemote],
+      },
+    },
+  };
+  const localRoot = {
+    ...rootB,
+    storesById: {
+      ...rootB.storesById,
+      'store-1': {
+        ...rootB.storesById['store-1'],
+        transactions: [txLocal],
+      },
+    },
+  };
+
+  const merged = mergeMultiStoreRootState(remoteRoot, localRoot);
+  const mergedTxIds = merged.storesById['store-1'].transactions.map((t) => t.id);
+  assert.ok(mergedTxIds.includes('tx-remote'));
+  assert.ok(mergedTxIds.includes('tx-local'));
+});
+

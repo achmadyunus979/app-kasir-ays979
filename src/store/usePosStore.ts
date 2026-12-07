@@ -66,6 +66,20 @@ import {
 } from '../utils/onlineStore';
 import { getTransactionDebtInfo, publishOnlineReceipt } from '../utils/receiptExport';
 import { applyPurchaseOrderItemToProduct } from '../utils/purchaseHelpers';
+import {
+  fetchRoomSyncStatus,
+  loadLocalRoomLink,
+  mergeMultiStoreRootState,
+  normalizeSyncEmail,
+  pullRoomSyncState,
+  pushRoomSyncState,
+  sanitizeRoomCode,
+  saveLocalRoomLink,
+  setupOrUpdateRoomSync,
+  unlockRoomSync,
+  type RoomLinkLocalInfo,
+  type RoomSyncMeta,
+} from '../utils/roomSync';
 import type {
   ParsedCustomerInput,
   ParsedProductInput,
@@ -422,6 +436,62 @@ export function usePosStore() {
   const hasCompletedInitialOnlinePollRef = useRef(false);
   const lastSyncedSlugRef = useRef<string>('');
 
+  // Multi-email Google Room Sync (Bearer token stored strictly in JS memory, never in localStorage)
+  const [roomLink, setRoomLink] = useState<RoomLinkLocalInfo | null>(() => loadLocalRoomLink());
+  const [roomToken, setRoomToken] = useState<string | null>(null);
+  const roomTokenRef = useRef<string | null>(null);
+  const [roomMeta, setRoomMeta] = useState<RoomSyncMeta | null>(null);
+  const [serverRoomLockRequired, setServerRoomLockRequired] = useState<boolean>(false);
+  const [kvAvailable, setKvAvailable] = useState<boolean>(true);
+  const [roomSyncBusy, setRoomSyncBusy] = useState<boolean>(false);
+  const [roomLastSyncAt, setRoomLastSyncAt] = useState<number | null>(null);
+  const [roomSyncError, setRoomSyncError] = useState<string | null>(null);
+  const rootStateRef = useRef<MultiStoreRootState>(rootState);
+  rootStateRef.current = rootState;
+  const roomLinkRef = useRef<RoomLinkLocalInfo | null>(roomLink);
+  roomLinkRef.current = roomLink;
+  const lastSyncedRevisionRef = useRef<number>(0);
+  const isApplyingRemoteSyncRef = useRef<boolean>(false);
+  const dirtySincePushRef = useRef<boolean>(false);
+  const syncInFlightRef = useRef<boolean>(false);
+  const hasMountedRootEffectRef = useRef<boolean>(false);
+
+  const normalizeIncomingRootState = (
+    raw: MultiStoreRootState,
+    fallbackRoot: MultiStoreRootState
+  ): MultiStoreRootState => {
+    const normalizedStores: Record<string, StoreWorkspace> = {};
+    const validOrder: string[] = [];
+    for (const sid of raw.storeOrder || []) {
+      const ws = raw.storesById?.[sid];
+      if (ws) {
+        normalizedStores[sid] = normalizeWorkspace(ws);
+        validOrder.push(sid);
+      }
+    }
+    if (validOrder.length === 0) return fallbackRoot;
+    const activeSid = normalizedStores[raw.activeStoreId] ? raw.activeStoreId : validOrder[0];
+    const validUsers = Array.isArray(raw.users) && raw.users.length > 0 ? raw.users : fallbackRoot.users;
+    return {
+      activeStoreId: activeSid,
+      storeOrder: validOrder,
+      storesById: normalizedStores,
+      users: validUsers,
+    };
+  };
+
+  useEffect(() => {
+    let active = true;
+    fetchRoomSyncStatus().then((status) => {
+      if (!active || !status) return;
+      setKvAvailable(status.kv);
+      setServerRoomLockRequired(status.requireRoomLock);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
   useEffect(() => {
     try {
       localStorage.setItem(ONLINE_ORDERS_STORAGE_KEY, JSON.stringify(onlineOrders.slice(0, 100)));
@@ -435,6 +505,17 @@ export function usePosStore() {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(rootState));
     } catch {
       // ignore storage quota errors
+    }
+    if (!hasMountedRootEffectRef.current) {
+      hasMountedRootEffectRef.current = true;
+      return;
+    }
+    if (isApplyingRemoteSyncRef.current) {
+      isApplyingRemoteSyncRef.current = false;
+      return;
+    }
+    if (roomTokenRef.current && roomLinkRef.current?.enabled !== false) {
+      dirtySincePushRef.current = true;
     }
   }, [rootState]);
 
@@ -455,8 +536,10 @@ export function usePosStore() {
     }
   }, [currentUserId, developerUserId, activeOutletId]);
 
-  const currentUser = rootState.users.find((u) => u.id === currentUserId) || null;
-  const developerUser = rootState.users.find((u) => u.id === developerUserId) || null;
+  const currentUser =
+    rootState.users.find((u) => u.id === currentUserId && u.isActive) || null;
+  const developerUser =
+    rootState.users.find((u) => u.id === developerUserId && u.isActive) || null;
   const isDeveloperSession =
     currentUser?.role === 'PEMILIK' || developerUser?.role === 'PEMILIK';
 
@@ -961,7 +1044,8 @@ export function usePosStore() {
     username: string,
     password: string
   ): { ok: boolean; error?: string; role?: UserRole } => {
-    const found = rootState.users.find(
+    const latestRoot = rootStateRef.current;
+    const found = latestRoot.users.find(
       (u) => u.username.toLowerCase() === username.trim().toLowerCase()
     );
     if (!found) return { ok: false, error: 'Username tidak ditemukan' };
@@ -972,12 +1056,12 @@ export function usePosStore() {
     const now = Date.now();
     const targetStoreId =
       found.role === 'PEMILIK'
-        ? rootState.activeStoreId
-        : found.storeId && rootState.storesById[found.storeId]
+        ? latestRoot.activeStoreId
+        : found.storeId && latestRoot.storesById[found.storeId]
         ? found.storeId
-        : rootState.storeOrder[0];
+        : latestRoot.storeOrder[0];
 
-    const targetWs = rootState.storesById[targetStoreId];
+    const targetWs = latestRoot.storesById[targetStoreId];
     const targetOutlet =
       targetWs?.outlets.find((o) => o.id === found.outletId) ||
       targetWs?.outlets.find((o) => o.isMain) ||
@@ -1010,6 +1094,9 @@ export function usePosStore() {
   const logout = () => {
     setCurrentUserId(null);
     setDeveloperUserId(null);
+    roomTokenRef.current = null;
+    setRoomToken(null);
+    dirtySincePushRef.current = false;
     setCart([]);
     setSelectedCustomerId(null);
     setSelectedRewardId(null);
@@ -1019,6 +1106,286 @@ export function usePosStore() {
     } catch {
       // ignore storage errors
     }
+  };
+
+  const handleRoomUnauthorized = (message?: string) => {
+    roomTokenRef.current = null;
+    setRoomToken(null);
+    dirtySincePushRef.current = false;
+    setRoomSyncError(
+      message || 'Sesi room dicabut atau sandi room telah diubah oleh Pemilik/Admin.'
+    );
+    setCurrentUserId(null);
+    setDeveloperUserId(null);
+    try {
+      localStorage.removeItem(AUTH_SESSION_STORAGE_KEY);
+    } catch {
+      // ignore
+    }
+    setToast('Akses Room dicabut / sandi room berubah. Silakan masuk ulang.');
+  };
+
+  const syncRoomCycle = async (opts?: { forcePush?: boolean }): Promise<boolean> => {
+    const token = roomTokenRef.current;
+    const link = roomLinkRef.current;
+    if (!token || !link || link.enabled === false) return false;
+    if (syncInFlightRef.current) return false;
+    syncInFlightRef.current = true;
+    setRoomSyncBusy(true);
+
+    try {
+      // 1. Pull if server has newer revision
+      const pullRes = await pullRoomSyncState({
+        roomCode: link.roomCode,
+        token,
+        sinceRevision: lastSyncedRevisionRef.current,
+      });
+
+      if (pullRes.unauthorized) {
+        handleRoomUnauthorized();
+        return false;
+      }
+
+      if (pullRes.ok && pullRes.meta) {
+        setRoomMeta(pullRes.meta);
+        if (pullRes.changed && pullRes.rootState) {
+          const normalizedRemote = normalizeIncomingRootState(
+            pullRes.rootState,
+            rootStateRef.current
+          );
+          const merged = dirtySincePushRef.current
+            ? mergeMultiStoreRootState(normalizedRemote, rootStateRef.current)
+            : normalizedRemote;
+          isApplyingRemoteSyncRef.current = true;
+          setRootState(merged);
+          rootStateRef.current = merged;
+        }
+        lastSyncedRevisionRef.current = pullRes.meta.revision;
+        setRoomLastSyncAt(Date.now());
+        setRoomSyncError(null);
+      }
+
+      // 2. Push local edits if dirty or forced
+      if (dirtySincePushRef.current || opts?.forcePush) {
+        const pushRes = await pushRoomSyncState({
+          roomCode: link.roomCode,
+          token,
+          baseRevision: lastSyncedRevisionRef.current,
+          rootState: rootStateRef.current,
+        });
+
+        if (pushRes.unauthorized) {
+          handleRoomUnauthorized(pushRes.error);
+          return false;
+        }
+
+        if (pushRes.conflict && pushRes.meta && pushRes.latestState) {
+          const normalizedLatest = normalizeIncomingRootState(
+            pushRes.latestState,
+            rootStateRef.current
+          );
+          const merged = mergeMultiStoreRootState(normalizedLatest, rootStateRef.current);
+          isApplyingRemoteSyncRef.current = true;
+          setRootState(merged);
+          rootStateRef.current = merged;
+          lastSyncedRevisionRef.current = pushRes.meta.revision;
+          setRoomMeta(pushRes.meta);
+
+          const retryRes = await pushRoomSyncState({
+            roomCode: link.roomCode,
+            token,
+            baseRevision: pushRes.meta.revision,
+            rootState: merged,
+          });
+          if (retryRes.ok && retryRes.meta) {
+            dirtySincePushRef.current = false;
+            lastSyncedRevisionRef.current = retryRes.meta.revision;
+            setRoomMeta(retryRes.meta);
+            setRoomLastSyncAt(Date.now());
+            setRoomSyncError(null);
+            return true;
+          }
+          setRoomSyncError(retryRes.error || 'Terjadi konflik sinkronisasi');
+          return false;
+        }
+
+        if (pushRes.ok && pushRes.meta) {
+          dirtySincePushRef.current = false;
+          lastSyncedRevisionRef.current = pushRes.meta.revision;
+          setRoomMeta(pushRes.meta);
+          setRoomLastSyncAt(Date.now());
+          setRoomSyncError(null);
+          return true;
+        }
+
+        if (pushRes.error) {
+          setRoomSyncError(pushRes.error);
+          return false;
+        }
+      }
+
+      return true;
+    } finally {
+      syncInFlightRef.current = false;
+      setRoomSyncBusy(false);
+    }
+  };
+
+  // Debounced auto-push whenever rootState mutates while room is unlocked
+  useEffect(() => {
+    if (!roomToken || roomLink?.enabled === false) return;
+    if (!dirtySincePushRef.current) return;
+    const timer = window.setTimeout(() => {
+      void syncRoomCycle();
+    }, 450);
+    return () => window.clearTimeout(timer);
+  }, [rootState, roomToken, roomLink?.enabled]);
+
+  // Real-time background polling (3s when visible) + focus/visibility immediate sync
+  useEffect(() => {
+    if (!roomToken || roomLink?.enabled === false) return;
+    const interval = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void syncRoomCycle();
+      }
+    }, 3000);
+    const handleWake = () => {
+      if (document.visibilityState === 'visible') {
+        void syncRoomCycle();
+      }
+    };
+    window.addEventListener('focus', handleWake);
+    document.addEventListener('visibilitychange', handleWake);
+    return () => {
+      window.clearInterval(interval);
+      window.removeEventListener('focus', handleWake);
+      document.removeEventListener('visibilitychange', handleWake);
+    };
+  }, [roomToken, roomLink?.roomCode, roomLink?.enabled]);
+
+  const unlockAndJoinRoom = async (
+    roomCodeInput: string,
+    emailInput: string,
+    roomPassword: string
+  ): Promise<{ ok: boolean; error?: string; notFound?: boolean; meta?: RoomSyncMeta }> => {
+    setRoomSyncBusy(true);
+    try {
+      const code = sanitizeRoomCode(roomCodeInput);
+      const email = normalizeSyncEmail(emailInput);
+      const res = await unlockRoomSync({ roomCode: code, email, roomPassword });
+      if (!res.ok || !res.token || !res.meta) {
+        return { ok: false, error: res.error, notFound: res.notFound };
+      }
+
+      roomTokenRef.current = res.token;
+      setRoomToken(res.token);
+      setRoomMeta(res.meta);
+      lastSyncedRevisionRef.current = res.meta.revision;
+      setRoomLastSyncAt(Date.now());
+      setRoomSyncError(null);
+
+      const nextLink: RoomLinkLocalInfo = {
+        roomCode: res.meta.roomCode,
+        email,
+        enabled: res.meta.enabled,
+        ownerEmail: res.meta.ownerEmail,
+      };
+      saveLocalRoomLink(nextLink);
+      setRoomLink(nextLink);
+      setServerRoomLockRequired(res.meta.enabled);
+
+      if (res.rootState) {
+        const normalizedRemote = normalizeIncomingRootState(
+          res.rootState,
+          rootStateRef.current
+        );
+        const sameRoomResume =
+          roomLinkRef.current?.roomCode === res.meta.roomCode &&
+          !shouldHydrateUntouchedSampleWorkspace(
+            rootStateRef.current.storesById[rootStateRef.current.activeStoreId] ||
+              normalizedRemote.storesById[normalizedRemote.activeStoreId]
+          );
+        const nextRoot = sameRoomResume
+          ? mergeMultiStoreRootState(normalizedRemote, rootStateRef.current)
+          : normalizedRemote;
+        isApplyingRemoteSyncRef.current = true;
+        dirtySincePushRef.current = false;
+        setRootState(nextRoot);
+        rootStateRef.current = nextRoot;
+      }
+
+      return { ok: true, meta: res.meta };
+    } finally {
+      setRoomSyncBusy(false);
+    }
+  };
+
+  const configureRoomSync = async (payload: {
+    roomCode: string;
+    ownerEmail: string;
+    roomPassword?: string;
+    currentRoomPassword?: string;
+    allowedEmails: Array<{ email: string; label?: string }>;
+    enabled: boolean;
+  }): Promise<{ ok: boolean; error?: string; meta?: RoomSyncMeta; kvSaved?: boolean }> => {
+    setRoomSyncBusy(true);
+    try {
+      const res = await setupOrUpdateRoomSync({
+        ...payload,
+        rootState: rootStateRef.current,
+        token: roomTokenRef.current,
+      });
+      if (!res.ok || !res.meta) {
+        return { ok: false, error: res.error };
+      }
+
+      if (res.token) {
+        roomTokenRef.current = res.token;
+        setRoomToken(res.token);
+      }
+      setRoomMeta(res.meta);
+      lastSyncedRevisionRef.current = res.meta.revision;
+      dirtySincePushRef.current = false;
+      setRoomLastSyncAt(Date.now());
+      setRoomSyncError(null);
+
+      const nextLink: RoomLinkLocalInfo = {
+        roomCode: res.meta.roomCode,
+        email: normalizeSyncEmail(payload.ownerEmail),
+        enabled: res.meta.enabled,
+        ownerEmail: res.meta.ownerEmail,
+      };
+      saveLocalRoomLink(nextLink);
+      setRoomLink(nextLink);
+      setServerRoomLockRequired(res.meta.enabled);
+
+      void fetchRoomSyncStatus().then((st) => {
+        if (st) {
+          setKvAvailable(st.kv);
+          setServerRoomLockRequired(st.requireRoomLock);
+        }
+      });
+
+      setToast(
+        res.meta.enabled
+          ? `Sinkronisasi Room "${res.meta.roomCode}" disimpan & aktif`
+          : `Sinkronisasi Room "${res.meta.roomCode}" dinonaktifkan`
+      );
+      return { ok: true, meta: res.meta, kvSaved: res.kvSaved };
+    } finally {
+      setRoomSyncBusy(false);
+    }
+  };
+
+  const detachLocalRoom = () => {
+    roomTokenRef.current = null;
+    setRoomToken(null);
+    setRoomMeta(null);
+    saveLocalRoomLink(null);
+    setRoomLink(null);
+    dirtySincePushRef.current = false;
+    setRoomSyncError(null);
+    setToast('Kaitan room di perangkat ini dilepas');
   };
 
   const switchActiveStore = (storeId: string) => {
@@ -3437,5 +3804,19 @@ export function usePosStore() {
     dismissDueDebtBanner: () => setDueDebtBannerDismissed(true),
     replayLowStockVoice,
     replayDebtDueVoice,
+    roomSync: {
+      roomLink,
+      roomMeta,
+      isRoomUnlocked: Boolean(roomToken),
+      serverRoomLockRequired,
+      kvAvailable,
+      lastSyncAt: roomLastSyncAt,
+      syncing: roomSyncBusy,
+      error: roomSyncError,
+    },
+    unlockAndJoinRoom,
+    configureRoomSync,
+    syncRoomNow: () => syncRoomCycle({ forcePush: true }),
+    detachLocalRoom,
   };
 }

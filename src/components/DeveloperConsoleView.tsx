@@ -7,6 +7,7 @@ import {
   EyeOff,
   KeyRound,
   LogIn,
+  Mail,
   RefreshCw,
   RotateCcw,
   Search,
@@ -15,6 +16,7 @@ import {
   UserPlus,
   X,
 } from 'lucide-react';
+import type { RoomLinkLocalInfo, RoomSyncMeta } from '../utils/roomSync';
 import type { PosDatabaseState } from '../data/seedData';
 import type { Outlet, StoreSummary, Transaction, User, UserRole } from '../types/pos';
 import {
@@ -55,6 +57,15 @@ interface DeveloperConsoleViewProps {
     error?: string;
   };
   onNotify: (msg: string) => void;
+  roomSync?: {
+    roomLink: RoomLinkLocalInfo | null;
+    roomMeta: RoomSyncMeta | null;
+    isRoomUnlocked: boolean;
+    syncing: boolean;
+    lastSyncAt: number | null;
+  };
+  onSyncRoomNow?: () => Promise<boolean>;
+  onOpenRoomSyncSettings?: () => void;
 }
 
 const ROLE_LABELS: Record<UserRole, string> = {
@@ -78,6 +89,9 @@ export const DeveloperConsoleView: React.FC<DeveloperConsoleViewProps> = ({
   onResetDemoData,
   onResetToZero,
   onNotify,
+  roomSync,
+  onSyncRoomNow,
+  onOpenRoomSyncSettings,
 }) => {
   const { t } = useAppLanguage();
   const canManagePemilik = canSystemReset || currentUser.role === 'PEMILIK';
@@ -246,6 +260,59 @@ export const DeveloperConsoleView: React.FC<DeveloperConsoleViewProps> = ({
             </div>
           )}
         </div>
+        </div>
+      )}
+
+      {/* SINKRONISASI ANTAR EMAIL GOOGLE (AKSES PEMILIK & ADMIN) */}
+      {onOpenRoomSyncSettings && (
+        <div className="rounded-xl bg-white dark:bg-slate-900 border border-teal-200 dark:border-teal-900/70 p-4 sm:p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+          <div className="space-y-1">
+            <div className="flex items-center gap-2">
+              <Mail className="w-4 h-4 text-teal-700 dark:text-teal-400 shrink-0" />
+              <h2 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                {t(
+                  'Sinkronisasi Antar Email Google (Multi-Perangkat)',
+                  'Google Email Multi-Device Sync'
+                )}
+              </h2>
+            </div>
+            <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+              {roomSync?.isRoomUnlocked && roomSync.roomMeta?.enabled
+                ? t(
+                    `Room "${roomSync.roomMeta.roomCode}" aktif (${roomSync.roomMeta.allowedEmails.length} email Google terdaftar · Pemilik Utama: ${roomSync.roomMeta.ownerEmail}).`,
+                    `Room "${roomSync.roomMeta.roomCode}" active (${roomSync.roomMeta.allowedEmails.length} registered Google emails · Primary Owner: ${roomSync.roomMeta.ownerEmail}).`
+                  )
+                : t(
+                    'Tambahkan email Google perangkat lain (Pemilik, Admin, Kasir) dan buat Sandi Khusus Room agar data tersinkron real-time.',
+                    'Authorize other Google emails (Owner, Admin, Cashier) and set a Room Password to sync workspace data in real-time.'
+                  )}
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {roomSync?.isRoomUnlocked && onSyncRoomNow && (
+              <button
+                type="button"
+                disabled={roomSync.syncing}
+                onClick={async () => {
+                  const ok = await onSyncRoomNow();
+                  onNotify(ok ? 'Data berhasil disinkronkan sekarang' : 'Gagal menyinkronkan data');
+                }}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-teal-300 dark:border-teal-800 text-teal-700 dark:text-teal-300 hover:bg-teal-50 dark:hover:bg-teal-950/50 text-xs font-semibold cursor-pointer disabled:opacity-60"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${roomSync.syncing ? 'animate-spin' : ''}`} />
+                <span>{roomSync.syncing ? 'Menyinkronkan...' : 'Sinkronkan Sekarang'}</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onOpenRoomSyncSettings}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-xs font-bold cursor-pointer whitespace-nowrap"
+            >
+              <Mail className="w-3.5 h-3.5" />
+              <span>{t('Atur Email & Sandi Room', 'Manage Room Emails & Password')}</span>
+            </button>
+          </div>
         </div>
       )}
 

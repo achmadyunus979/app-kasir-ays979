@@ -110,6 +110,7 @@ export function App() {
 
   const [openOnlineOrdersSignal, setOpenOnlineOrdersSignal] = useState(0);
   const [openDebtsSignal, setOpenDebtsSignal] = useState(0);
+  const [openRoomSyncSignal, setOpenRoomSyncSignal] = useState(0);
   const [receiptTx, setReceiptTx] = useState<Transaction | null>(null);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [desktopSidebarOpen, setDesktopSidebarOpen] = useState(true);
@@ -351,10 +352,15 @@ export function App() {
 
   // Support ?autostart=1 for automated quick entry
   useEffect(() => {
+    const roomLocked = Boolean(
+      (store.roomSync.roomLink?.enabled || store.roomSync.serverRoomLockRequired) &&
+        !store.roomSync.isRoomUnlocked
+    );
     if (
       publicRoute === null &&
       onlineStoreRoute === null &&
       !currentUser &&
+      !roomLocked &&
       typeof window !== 'undefined'
     ) {
       const params = new URLSearchParams(window.location.search);
@@ -365,7 +371,14 @@ export function App() {
         }
       }
     }
-  }, [currentUser, publicRoute, onlineStoreRoute]);
+  }, [
+    currentUser,
+    publicRoute,
+    onlineStoreRoute,
+    store.roomSync.roomLink?.enabled,
+    store.roomSync.serverRoomLockRequired,
+    store.roomSync.isRoomUnlocked,
+  ]);
 
   const navItems = useMemo(() => {
     if (!currentUser) return [];
@@ -513,12 +526,21 @@ export function App() {
     );
   }
 
-  if (!currentUser) {
+  const needsRoomGate = Boolean(
+    (store.roomSync.roomLink?.enabled || store.roomSync.serverRoomLockRequired) &&
+      !store.roomSync.isRoomUnlocked
+  );
+
+  if (!currentUser || needsRoomGate) {
     return (
       <>
         <LoginView
           storeName={state.settings.storeName || 'Sistem Kasir & Manajemen Stok'}
           onLogin={handleLogin}
+          roomSync={store.roomSync}
+          onUnlockRoom={store.unlockAndJoinRoom}
+          onDetachLocalRoom={store.detachLocalRoom}
+          alreadyLoggedIn={Boolean(currentUser)}
         />
         <OfflineIndicator />
       </>
@@ -1209,6 +1231,12 @@ export function App() {
                 onResetDemoData={store.resetDemoData}
                 onResetToZero={store.resetAppToZero}
                 onNotify={(msg) => store.setToast(msg)}
+                roomSync={store.roomSync}
+                onSyncRoomNow={store.syncRoomNow}
+                onOpenRoomSyncSettings={() => {
+                  setOpenRoomSyncSignal((n) => n + 1);
+                  setActiveRoute('SETTINGS');
+                }}
               />
             )}
 
@@ -1245,6 +1273,11 @@ export function App() {
                 onResetToZero={store.resetAppToZero}
                 onLogout={store.logout}
                 onNotify={(msg) => store.setToast(msg)}
+                roomSync={store.roomSync}
+                onConfigureRoomSync={store.configureRoomSync}
+                onSyncRoomNow={store.syncRoomNow}
+                onDetachLocalRoom={store.detachLocalRoom}
+                openRoomSyncSignal={openRoomSyncSignal}
               />
             )}
         </main>

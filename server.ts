@@ -1,5 +1,6 @@
 import express from 'express';
 import type { Request, Response } from 'express';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { GoogleGenAI } from '@google/genai';
@@ -68,12 +69,14 @@ const DATA_DIR = path.resolve(process.cwd(), 'data');
 const RECEIPTS_FILE = path.resolve(DATA_DIR, 'receipts.json');
 const STOREFRONT_FILE = path.resolve(DATA_DIR, 'storefront.json');
 const ONLINE_ORDERS_FILE = path.resolve(DATA_DIR, 'online_orders.json');
+const ROOM_SYNC_FILE = path.resolve(DATA_DIR, 'room_sync.json');
 const DIST_DIR = path.resolve(process.cwd(), 'dist');
 
 if (
   !RECEIPTS_FILE.startsWith(DATA_DIR + path.sep) ||
   !STOREFRONT_FILE.startsWith(DATA_DIR + path.sep) ||
-  !ONLINE_ORDERS_FILE.startsWith(DATA_DIR + path.sep)
+  !ONLINE_ORDERS_FILE.startsWith(DATA_DIR + path.sep) ||
+  !ROOM_SYNC_FILE.startsWith(DATA_DIR + path.sep)
 ) {
   throw new Error('Invalid storage path configuration');
 }
@@ -840,7 +843,7 @@ async function startServer() {
           .filter((acc): acc is Record<string, unknown> => Boolean(acc && typeof acc === 'object'))
           .map((acc, idx) => ({
             id: typeof acc.id === 'string' && acc.id.trim() ? acc.id.slice(0, 48) : `pay-${idx}`,
-            type: acc.type === 'EWALLET' ? 'EWALLET' : 'BANK',
+            type: acc.type === 'EWALLET' ? ('EWALLET' as const) : ('BANK' as const),
             providerName: String(acc.providerName || '').trim().slice(0, 60),
             accountNumber: String(acc.accountNumber || '').trim().slice(0, 60),
             accountHolder: String(acc.accountHolder || '').trim().slice(0, 100),
@@ -1251,6 +1254,452 @@ async function startServer() {
 
   app.get('/api/manifest.webmanifest', handleDynamicManifest);
   app.get('/manifest.webmanifest', handleDynamicManifest);
+
+  // =========================================================================
+  // MULTI-EMAIL GOOGLE WORKSPACE SYNC & ROOM PASSWORD AUTH (LOCAL SERVER)
+  // =========================================================================
+  interface StoredRoomAllowedEmail {
+    email: string;
+    label?: string;
+    addedAt: number;
+  }
+  interface StoredRoomMeta {
+    roomCode: string;
+    ownerEmail: string;
+    allowedEmails: StoredRoomAllowedEmail[];
+    passwordHash: string;
+    tokenSecret: string;
+    authVersion: number;
+    enabled: boolean;
+    revision: number;
+    updatedAt: number;
+    updatedByEmail: string;
+  }
+  interface StoredRoomStateBlob {
+    revision: number;
+    updatedAt: number;
+    updatedByEmail: string;
+    rootState: Record<string, unknown>;
+  }
+  interface StoredRoomDiskBundle {
+    meta: StoredRoomMeta;
+    state?: StoredRoomStateBlob | null;
+  }
+
+  const loadRoomStoreFromDisk = (): Map<string, StoredRoomDiskBundle> => {
+    const map = new Map<string, StoredRoomDiskBundle>();
+    try {
+      if (!fs.existsSync(ROOM_SYNC_FILE)) return map;
+      const raw = JSON.parse(fs.readFileSync(ROOM_SYNC_FILE, 'utf8')) as unknown;
+      if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+        for (const [k, v] of Object.entries(raw as Record<string, StoredRoomDiskBundle>)) {
+          if (v && v.meta && typeof v.meta.roomCode === 'string') {
+            map.set(k, v);
+          }
+        }
+      }
+    } catch {
+      // ignore corrupted disk cache
+    }
+    return map;
+  };
+
+  const roomDiskStore = loadRoomStoreFromDisk();
+  const persistRoomStoreToDisk = () => {
+    try {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+      const tmp = path.resolve(DATA_DIR, 'room_sync.json.tmp');
+      if (!tmp.startsWith(DATA_DIR + path.sep)) return;
+      const obj: Record<string, StoredRoomDiskBundle> = {};
+      roomDiskStore.forEach((v, k) => {
+        obj[k] = v;
+      });
+      fs.writeFileSync(tmp, JSON.stringify(obj), 'utf8');
+      fs.renameSync(tmp, ROOM_SYNC_FILE);
+    } catch {
+      // ignore disk flush errors
+    }
+  };
+
+  const sanitizeRoomCodeLocal = (raw: unknown): string => {
+    const cleaned = String(raw || '')
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9-]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 48);
+    return cleaned || 'toko-ayspos';
+  };
+  const normalizeEmailLocal = (raw: unknown): string =>
+    String(raw || '').trim().toLowerCase().slice(0, 120);
+  const isValidEmailLocal = (raw: unknown): boolean =>
+    /^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/i.test(normalizeEmailLocal(raw));
+  const hashRoomPasswordLocal = (rawPassword: string): string => {
+    const salt = crypto.randomBytes(16).toString('hex');
+    const derived = crypto.scryptSync(rawPassword, salt, 64).toString('hex');
+    return `scrypt:${salt}:${derived}`;
+  };
+  const verifyRoomPasswordLocal = (rawPassword: string, storedHash: string): boolean => {
+    try {
+      const parts = storedHash.split(':');
+      if (parts.length !== 3 || parts[0] !== 'scrypt') return false;
+      const derived = crypto.scryptSync(rawPassword, parts[1], 64);
+      const expected = Buffer.from(parts[2], 'hex');
+      return derived.length === expected.length && crypto.timingSafeEqual(derived, expected);
+    } catch {
+      return false;
+    }
+  };
+  const isEmailAuthorizedLocal = (meta: StoredRoomMeta, email: string): boolean => {
+    const norm = normalizeEmailLocal(email);
+    if (!norm) return false;
+    if (norm === normalizeEmailLocal(meta.ownerEmail)) return true;
+    return meta.allowedEmails.some((e) => normalizeEmailLocal(e.email) === norm);
+  };
+  const signRoomTokenLocal = (meta: StoredRoomMeta, email: string): string => {
+    const payload = Buffer.from(
+      JSON.stringify({
+        r: meta.roomCode,
+        e: normalizeEmailLocal(email),
+        v: meta.authVersion,
+        exp: Date.now() + 30 * 24 * 60 * 60 * 1000,
+      }),
+      'utf8'
+    ).toString('base64url');
+    const sig = crypto
+      .createHmac('sha256', meta.tokenSecret)
+      .update(payload)
+      .digest('base64url');
+    return `${payload}.${sig}`;
+  };
+  const verifyRoomTokenLocal = (
+    meta: StoredRoomMeta,
+    authHeader: string | undefined
+  ): string | null => {
+    if (!authHeader || !authHeader.startsWith('Bearer ')) return null;
+    const token = authHeader.slice(7).trim();
+    const dotIdx = token.indexOf('.');
+    if (dotIdx <= 0) return null;
+    const payloadB64 = token.slice(0, dotIdx);
+    const sigB64 = token.slice(dotIdx + 1);
+    try {
+      const expectedSig = crypto
+        .createHmac('sha256', meta.tokenSecret)
+        .update(payloadB64)
+        .digest('base64url');
+      const sigBuf = Buffer.from(sigB64, 'utf8');
+      const expectedBuf = Buffer.from(expectedSig, 'utf8');
+      if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
+        return null;
+      }
+      const parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as {
+        r?: string;
+        e?: string;
+        v?: number;
+        exp?: number;
+      };
+      if (
+        parsed.r !== meta.roomCode ||
+        parsed.v !== meta.authVersion ||
+        typeof parsed.exp !== 'number' ||
+        parsed.exp < Date.now() ||
+        typeof parsed.e !== 'string' ||
+        !isEmailAuthorizedLocal(meta, parsed.e)
+      ) {
+        return null;
+      }
+      return normalizeEmailLocal(parsed.e);
+    } catch {
+      return null;
+    }
+  };
+  const toSafeMetaLocal = (meta: StoredRoomMeta) => ({
+    roomCode: meta.roomCode,
+    ownerEmail: meta.ownerEmail,
+    allowedEmails: meta.allowedEmails,
+    enabled: meta.enabled,
+    revision: meta.revision,
+    updatedAt: meta.updatedAt,
+    updatedByEmail: meta.updatedByEmail,
+  });
+
+  app.get('/api/room-sync/status', (_req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const hasActive = Array.from(roomDiskStore.values()).some((entry) => entry.meta.enabled);
+    res.json({ ok: true, kv: true, requireRoomLock: hasActive });
+  });
+
+  app.post('/api/room-sync/setup', (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const raw = (req.body || {}) as Record<string, unknown>;
+    const roomCode = sanitizeRoomCodeLocal(raw.roomCode);
+    const ownerEmail = normalizeEmailLocal(raw.ownerEmail);
+    const roomPassword = typeof raw.roomPassword === 'string' ? raw.roomPassword.trim() : '';
+    const currentRoomPassword =
+      typeof raw.currentRoomPassword === 'string' ? raw.currentRoomPassword.trim() : '';
+    const enabled = raw.enabled !== false;
+
+    if (!isValidEmailLocal(ownerEmail)) {
+      res.status(400).json({ ok: false, error: 'Masukkan email Google Pemilik/Admin yang valid.' });
+      return;
+    }
+
+    const existingBundle = roomDiskStore.get(roomCode);
+    const existing = existingBundle?.meta;
+    const now = Date.now();
+
+    if (!existing) {
+      if (roomPassword.length < 6) {
+        res.status(400).json({
+          ok: false,
+          error: 'Sandi khusus room minimal 6 karakter saat membuat room baru.',
+        });
+        return;
+      }
+    } else {
+      const verifiedEmail = verifyRoomTokenLocal(existing, req.headers.authorization);
+      const bearerIsOwner = verifiedEmail === normalizeEmailLocal(existing.ownerEmail);
+      const passwordMatches =
+        currentRoomPassword.length > 0 &&
+        verifyRoomPasswordLocal(currentRoomPassword, existing.passwordHash);
+      if (!bearerIsOwner && !passwordMatches) {
+        res.status(403).json({
+          ok: false,
+          error:
+            'Room ini sudah terdaftar. Hanya Pemilik/Admin room atau pemegang sandi room saat ini yang boleh mengubahnya.',
+        });
+        return;
+      }
+    }
+
+    if (roomPassword && roomPassword.length < 6) {
+      res.status(400).json({ ok: false, error: 'Sandi khusus room baru minimal 6 karakter.' });
+      return;
+    }
+
+    const rawAllowed = Array.isArray(raw.allowedEmails) ? raw.allowedEmails : [];
+    const dedupedMap = new Map<string, StoredRoomAllowedEmail>();
+    dedupedMap.set(ownerEmail, { email: ownerEmail, label: 'Pemilik Utama', addedAt: now });
+    for (const item of rawAllowed.slice(0, 50)) {
+      if (!item || typeof item !== 'object') continue;
+      const obj = item as Record<string, unknown>;
+      const em = normalizeEmailLocal(obj.email);
+      if (!isValidEmailLocal(em) || em === ownerEmail) continue;
+      const prevEntry = existing?.allowedEmails.find((e) => normalizeEmailLocal(e.email) === em);
+      dedupedMap.set(em, {
+        email: em,
+        ...(typeof obj.label === 'string' && obj.label.trim()
+          ? { label: obj.label.trim().slice(0, 40) }
+          : prevEntry?.label
+          ? { label: prevEntry.label }
+          : {}),
+        addedAt: prevEntry?.addedAt || now,
+      });
+    }
+    const nextAllowed = Array.from(dedupedMap.values());
+    const removedAnyEmail = existing
+      ? existing.allowedEmails.some(
+          (oldEntry) => !nextAllowed.some((n) => n.email === normalizeEmailLocal(oldEntry.email))
+        )
+      : false;
+    const shouldRotateAuthVersion = Boolean(roomPassword) || removedAnyEmail || !enabled;
+
+    const candidateState =
+      raw.rootState &&
+      typeof raw.rootState === 'object' &&
+      !Array.isArray(raw.rootState) &&
+      (raw.rootState as Record<string, unknown>).storesById
+        ? (raw.rootState as Record<string, unknown>)
+        : null;
+
+    if (candidateState && JSON.stringify(candidateState).length > 920_000) {
+      res.status(413).json({
+        ok: false,
+        error: 'Ukuran data workspace terlalu besar untuk disinkronkan (>900 KB).',
+      });
+      return;
+    }
+
+    const nextRevision = existing
+      ? candidateState
+        ? existing.revision + 1
+        : existing.revision
+      : 1;
+
+    const nextMeta: StoredRoomMeta = {
+      roomCode,
+      ownerEmail,
+      allowedEmails: nextAllowed,
+      passwordHash: roomPassword ? hashRoomPasswordLocal(roomPassword) : existing!.passwordHash,
+      tokenSecret: existing?.tokenSecret || crypto.randomBytes(32).toString('hex'),
+      authVersion: existing
+        ? shouldRotateAuthVersion
+          ? existing.authVersion + 1
+          : existing.authVersion
+        : 1,
+      enabled,
+      revision: nextRevision,
+      updatedAt: now,
+      updatedByEmail: ownerEmail,
+    };
+
+    const nextStateBlob: StoredRoomStateBlob | null = candidateState
+      ? {
+          revision: nextRevision,
+          updatedAt: now,
+          updatedByEmail: ownerEmail,
+          rootState: candidateState,
+        }
+      : existingBundle?.state || null;
+
+    roomDiskStore.set(roomCode, { meta: nextMeta, state: nextStateBlob });
+    persistRoomStoreToDisk();
+
+    const token = signRoomTokenLocal(nextMeta, ownerEmail);
+    res.json({ ok: true, token, meta: toSafeMetaLocal(nextMeta), kvSaved: true });
+  });
+
+  app.post('/api/room-sync/:roomCode/unlock', (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const roomCode = sanitizeRoomCodeLocal(req.params.roomCode);
+    const raw = (req.body || {}) as Record<string, unknown>;
+    const email = normalizeEmailLocal(raw.email);
+    const roomPassword = typeof raw.roomPassword === 'string' ? raw.roomPassword.trim() : '';
+
+    if (!isValidEmailLocal(email) || !roomPassword) {
+      res.status(400).json({ ok: false, error: 'Email Google dan Sandi Room wajib diisi.' });
+      return;
+    }
+
+    const bundle = roomDiskStore.get(roomCode);
+    if (!bundle) {
+      res.status(404).json({
+        ok: false,
+        notFound: true,
+        error: `Room "${roomCode}" tidak ditemukan di server.`,
+      });
+      return;
+    }
+    const meta = bundle.meta;
+    if (!meta.enabled) {
+      res.status(403).json({
+        ok: false,
+        error: 'Sinkronisasi Room sedang dinonaktifkan oleh Pemilik/Admin.',
+      });
+      return;
+    }
+    if (!isEmailAuthorizedLocal(meta, email)) {
+      res.status(403).json({
+        ok: false,
+        error: `Email ${email} belum didaftarkan di room ini. Hubungi Pemilik / Admin.`,
+      });
+      return;
+    }
+    if (!verifyRoomPasswordLocal(roomPassword, meta.passwordHash)) {
+      res.status(401).json({
+        ok: false,
+        error: 'Sandi khusus room salah. Minta sandi terbaru dari Admin.',
+      });
+      return;
+    }
+
+    const token = signRoomTokenLocal(meta, email);
+    res.json({
+      ok: true,
+      token,
+      meta: toSafeMetaLocal(meta),
+      rootState: bundle.state?.rootState || null,
+    });
+  });
+
+  app.get('/api/room-sync/:roomCode', (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const roomCode = sanitizeRoomCodeLocal(req.params.roomCode);
+    const bundle = roomDiskStore.get(roomCode);
+    if (!bundle) {
+      res.status(404).json({ ok: false, error: 'Room tidak ditemukan' });
+      return;
+    }
+    const verifiedEmail = verifyRoomTokenLocal(bundle.meta, req.headers.authorization);
+    if (!verifiedEmail || !bundle.meta.enabled) {
+      res.status(401).json({ ok: false, error: 'Sesi room tidak valid atau akses telah dicabut' });
+      return;
+    }
+    const sinceRaw = req.query.sinceRevision;
+    const sinceRevision = typeof sinceRaw === 'string' ? Number(sinceRaw) : NaN;
+    if (Number.isFinite(sinceRevision) && sinceRevision >= bundle.meta.revision) {
+      res.json({ ok: true, changed: false, meta: toSafeMetaLocal(bundle.meta) });
+      return;
+    }
+    res.json({
+      ok: true,
+      changed: true,
+      meta: toSafeMetaLocal(bundle.meta),
+      rootState: bundle.state?.rootState || null,
+    });
+  });
+
+  app.post('/api/room-sync/:roomCode/push', (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const roomCode = sanitizeRoomCodeLocal(req.params.roomCode);
+    const bundle = roomDiskStore.get(roomCode);
+    if (!bundle) {
+      res.status(404).json({ ok: false, error: 'Room tidak ditemukan' });
+      return;
+    }
+    const verifiedEmail = verifyRoomTokenLocal(bundle.meta, req.headers.authorization);
+    if (!verifiedEmail || !bundle.meta.enabled) {
+      res.status(401).json({ ok: false, error: 'Sesi room tidak valid atau akses telah dicabut' });
+      return;
+    }
+    const raw = (req.body || {}) as Record<string, unknown>;
+    const rootState = raw.rootState;
+    if (
+      !rootState ||
+      typeof rootState !== 'object' ||
+      Array.isArray(rootState) ||
+      !(rootState as Record<string, unknown>).storesById
+    ) {
+      res.status(400).json({ ok: false, error: 'Format data workspace tidak valid' });
+      return;
+    }
+    if (JSON.stringify(rootState).length > 920_000) {
+      res.status(413).json({
+        ok: false,
+        error: 'Ukuran data workspace terlalu besar (>900 KB).',
+      });
+      return;
+    }
+    const baseRevision = typeof raw.baseRevision === 'number' ? raw.baseRevision : 0;
+    if (baseRevision < bundle.meta.revision) {
+      res.status(409).json({
+        ok: false,
+        conflict: true,
+        meta: toSafeMetaLocal(bundle.meta),
+        latestState: bundle.state?.rootState || null,
+      });
+      return;
+    }
+    const now = Date.now();
+    const nextRevision = bundle.meta.revision + 1;
+    const nextMeta: StoredRoomMeta = {
+      ...bundle.meta,
+      revision: nextRevision,
+      updatedAt: now,
+      updatedByEmail: verifiedEmail,
+    };
+    roomDiskStore.set(roomCode, {
+      meta: nextMeta,
+      state: {
+        revision: nextRevision,
+        updatedAt: now,
+        updatedByEmail: verifiedEmail,
+        rootState: rootState as Record<string, unknown>,
+      },
+    });
+    persistRoomStoreToDisk();
+    res.json({ ok: true, meta: toSafeMetaLocal(nextMeta) });
+  });
 
   if (process.env.NODE_ENV === 'production' && fs.existsSync(DIST_DIR)) {
     app.use(

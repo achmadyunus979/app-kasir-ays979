@@ -12,6 +12,7 @@ import {
   Edit2,
   ExternalLink,
   Eye,
+  EyeOff,
   Globe,
   KeyRound,
   Laptop,
@@ -178,7 +179,12 @@ interface SettingsViewProps {
     ownerEmail: string;
     roomPassword?: string;
     currentRoomPassword?: string;
-    allowedEmails: Array<{ email: string; label?: string }>;
+    allowedEmails: Array<{
+      email: string;
+      role?: User['role'];
+      userId?: string;
+      label?: string;
+    }>;
     enabled: boolean;
   }) => Promise<{ ok: boolean; error?: string; meta?: RoomSyncMeta; kvSaved?: boolean }>;
   onSyncRoomNow?: () => Promise<boolean>;
@@ -496,6 +502,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [oldPass, setOldPass] = useState('');
   const [newPass, setNewPass] = useState('');
   const [confirmPass, setConfirmPass] = useState('');
+  const [showOldPass, setShowOldPass] = useState(false);
+  const [showNewPass, setShowNewPass] = useState(false);
+  const [showConfirmPass, setShowConfirmPass] = useState(false);
   const [passStatus, setPassStatus] = useState<{ ok: boolean; text: string } | null>(null);
 
   // Bank & E-Wallet Payment Accounts
@@ -505,13 +514,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [payHolder, setPayHolder] = useState('');
 
   // Multi-Email Google Room Sync
-  const defaultRoomCode = sanitizeRoomCode(
-    roomSync?.roomMeta?.roomCode ||
-      roomSync?.roomLink?.roomCode ||
-      settings.onlineStoreSlug ||
-      settings.storeName
-  );
-  const [syncRoomCode, setSyncRoomCode] = useState<string>(defaultRoomCode);
+  const existingRoomCode = roomSync?.roomMeta?.roomCode || roomSync?.roomLink?.roomCode || '';
+  const [syncRoomCode, setSyncRoomCode] = useState<string>(existingRoomCode);
   const [syncOwnerEmail, setSyncOwnerEmail] = useState<string>(
     roomSync?.roomMeta?.ownerEmail ||
       roomSync?.roomLink?.ownerEmail ||
@@ -525,9 +529,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     roomSync?.roomMeta?.allowedEmails || []
   );
   const [syncNewEmail, setSyncNewEmail] = useState('');
+  const [syncNewEmailUserId, setSyncNewEmailUserId] = useState('');
   const [syncNewEmailLabel, setSyncNewEmailLabel] = useState('');
   const [syncNewRoomPass, setSyncNewRoomPass] = useState('');
   const [syncCurrentRoomPass, setSyncCurrentRoomPass] = useState('');
+  const [showSyncNewRoomPass, setShowSyncNewRoomPass] = useState(false);
+  const [showSyncCurrentRoomPass, setShowSyncCurrentRoomPass] = useState(false);
   const [syncSaveFeedback, setSyncSaveFeedback] = useState<{
     ok: boolean;
     text: string;
@@ -536,10 +543,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   useEffect(() => {
     if (roomSync?.roomMeta) {
+      const ownerNorm = normalizeSyncEmail(roomSync.roomMeta.ownerEmail);
       setSyncRoomCode(roomSync.roomMeta.roomCode);
       setSyncOwnerEmail(roomSync.roomMeta.ownerEmail);
       setSyncEnabled(roomSync.roomMeta.enabled);
-      setSyncAllowedEmails(roomSync.roomMeta.allowedEmails);
+      setSyncAllowedEmails(
+        roomSync.roomMeta.allowedEmails.map((entry) => ({
+          ...entry,
+          role: normalizeSyncEmail(entry.email) === ownerNorm ? 'PEMILIK' : 'ADMIN',
+        }))
+      );
     } else if (roomSync?.roomLink) {
       setSyncRoomCode(roomSync.roomLink.roomCode);
       if (roomSync.roomLink.ownerEmail || roomSync.roomLink.email) {
@@ -568,24 +581,26 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     if (email === owner) {
       setSyncSaveFeedback({
         ok: false,
-        text: 'Email pemilik utama sudah otomatis memiliki akses penuh.',
+        text: 'Email Pemilik Utama (Developer) sudah otomatis terdaftar sebagai Pemilik.',
       });
       return;
     }
     setSyncAllowedEmails((prev) => {
-      if (prev.some((e) => normalizeSyncEmail(e.email) === email)) {
-        return prev;
+      const nextEntry: RoomAllowedEmailEntry = {
+        email,
+        role: 'ADMIN',
+        ...(syncNewEmailUserId ? { userId: syncNewEmailUserId } : {}),
+        ...(syncNewEmailLabel.trim() ? { label: syncNewEmailLabel.trim().slice(0, 40) } : {}),
+        addedAt: Date.now(),
+      };
+      const existingIdx = prev.findIndex((e) => normalizeSyncEmail(e.email) === email);
+      if (existingIdx >= 0) {
+        return prev.map((e, idx) => (idx === existingIdx ? nextEntry : e));
       }
-      return [
-        ...prev,
-        {
-          email,
-          ...(syncNewEmailLabel.trim() ? { label: syncNewEmailLabel.trim().slice(0, 40) } : {}),
-          addedAt: Date.now(),
-        },
-      ];
+      return [...prev, nextEntry];
     });
     setSyncNewEmail('');
+    setSyncNewEmailUserId('');
     setSyncNewEmailLabel('');
     setSyncSaveFeedback(null);
   };
@@ -594,23 +609,40 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     e.preventDefault();
     if (!onConfigureRoomSync) return;
     setSyncSaveFeedback(null);
+    const cleanedRoomCode = syncRoomCode
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9-]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 48);
+    if (cleanedRoomCode.length < 3) {
+      setSyncSaveFeedback({
+        ok: false,
+        text: 'Tulis Kode Room / Toko minimal 3 karakter (huruf, angka, atau tanda hubung).',
+      });
+      return;
+    }
     const owner = normalizeSyncEmail(syncOwnerEmail);
     if (!isValidSyncEmail(owner)) {
       setSyncSaveFeedback({
         ok: false,
-        text: 'Masukkan email Google Pemilik / Admin utama yang valid.',
+        text: 'Masukkan email Google Pemilik Utama (Developer) yang valid.',
       });
       return;
     }
     const res = await onConfigureRoomSync({
-      roomCode: sanitizeRoomCode(syncRoomCode),
+      roomCode: cleanedRoomCode,
       ownerEmail: owner,
       ...(syncNewRoomPass.trim() ? { roomPassword: syncNewRoomPass.trim() } : {}),
       ...(syncCurrentRoomPass.trim() ? { currentRoomPassword: syncCurrentRoomPass.trim() } : {}),
-      allowedEmails: syncAllowedEmails.map((entry) => ({
-        email: entry.email,
-        label: entry.label,
-      })),
+      allowedEmails: syncAllowedEmails
+        .filter((entry) => normalizeSyncEmail(entry.email) !== owner)
+        .map((entry) => ({
+          email: entry.email,
+          role: 'ADMIN' as const,
+          ...(entry.userId ? { userId: entry.userId } : {}),
+          label: entry.label,
+        })),
       enabled: syncEnabled,
     });
     if (!res.ok) {
@@ -625,25 +657,29 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     setSyncSaveFeedback({
       ok: true,
       text: res.meta?.enabled
-        ? `Room "${res.meta.roomCode}" aktif (${res.meta.allowedEmails.length} email terdaftar). Data otomatis sinkron ke perangkat lain.`
+        ? `Room "${res.meta.roomCode}" aktif (${res.meta.allowedEmails.length} email terdaftar). Email tambahan masuk sebagai Admin & sinkron real-time.`
         : `Kunci & sinkronisasi Room "${res.meta?.roomCode}" dinonaktifkan.`,
     });
   };
 
   const handleCopyRoomInviteInfo = async () => {
     const code = sanitizeRoomCode(syncRoomCode);
+    const owner = normalizeSyncEmail(syncOwnerEmail);
+    const invitedList = syncAllowedEmails.filter((e) => normalizeSyncEmail(e.email) !== owner);
     const emailsText =
-      syncAllowedEmails.length > 0
-        ? syncAllowedEmails.map((e) => `- ${e.email}${e.label ? ` (${e.label})` : ''}`).join('\n')
-        : `- ${normalizeSyncEmail(syncOwnerEmail)}`;
+      invitedList.length > 0
+        ? invitedList
+            .map((e) => `- ${e.email} [Admin]${e.label ? ` (${e.label})` : ''}`)
+            .join('\n')
+        : `- ${owner} [Pemilik Utama - Developer]`;
     const appOrigin = typeof window !== 'undefined' ? window.location.origin : '';
     const snippet = [
       `Akses Room Kasir AysPOS (${settings.storeName})`,
       appOrigin ? `Link Aplikasi: ${appOrigin}` : '',
       `Kode Room: ${code}`,
-      `Email Google Terdaftar:`,
+      `Email Google Terdaftar (Role Admin):`,
       emailsText,
-      `Sandi Khusus Room: (minta langsung ke Admin/Pemilik)`,
+      `Sandi Khusus Room: (minta langsung ke Pemilik / Admin)`,
     ]
       .filter(Boolean)
       .join('\n');
@@ -1816,7 +1852,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     type="text"
                     value={syncRoomCode}
                     onChange={(e) => setSyncRoomCode(e.target.value)}
-                    placeholder="toko-ayspos"
+                    placeholder="Tulis kode room toko sendiri (mis. toko-berkah)"
                     required
                     className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm font-mono text-slate-900 dark:text-slate-100"
                   />
@@ -1827,7 +1863,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                    Email Google Pemilik / Admin Utama
+                    Email Google Pemilik Utama (Khusus Developer)
                   </label>
                   <input
                     type="email"
@@ -1838,7 +1874,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm text-slate-900 dark:text-slate-100"
                   />
                   <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
-                    Hanya email Pemilik Utama (atau pemegang sandi room) yang dapat menambah/menghapus akses email.
+                    Role Pemilik khusus untuk Developer Utama dan tidak dapat ditambahkan ke email lain. Hanya Pemilik Utama (atau pemegang sandi room) yang dapat mengatur akses email.
                   </p>
                 </div>
               </div>
@@ -1850,19 +1886,29 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       ? 'Sandi Khusus Room Baru (Opsional jika ingin ganti)'
                       : 'Sandi Khusus Masuk Room / Toko (Min. 6 Karakter)'}
                   </label>
-                  <input
-                    type="password"
-                    value={syncNewRoomPass}
-                    onChange={(e) => setSyncNewRoomPass(e.target.value)}
-                    placeholder={
-                      roomSync?.roomMeta
-                        ? 'Kosongkan jika tetap pakai sandi lama'
-                        : 'Buat sandi khusus room toko...'
-                    }
-                    minLength={roomSync?.roomMeta ? undefined : 6}
-                    required={!roomSync?.roomMeta}
-                    className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm text-slate-900 dark:text-slate-100"
-                  />
+                  <div className="relative">
+                    <input
+                      type={showSyncNewRoomPass ? 'text' : 'password'}
+                      value={syncNewRoomPass}
+                      onChange={(e) => setSyncNewRoomPass(e.target.value)}
+                      placeholder={
+                        roomSync?.roomMeta
+                          ? 'Kosongkan jika tetap pakai sandi lama'
+                          : 'Buat sandi khusus room toko...'
+                      }
+                      minLength={roomSync?.roomMeta ? undefined : 6}
+                      required={!roomSync?.roomMeta}
+                      className="w-full pl-3 pr-10 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm text-slate-900 dark:text-slate-100"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowSyncNewRoomPass((v) => !v)}
+                      aria-label={showSyncNewRoomPass ? 'Sembunyikan sandi room' : 'Lihat sandi room'}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer p-0.5"
+                    >
+                      {showSyncNewRoomPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
                 </div>
 
                 {(!roomSync?.isRoomUnlocked ||
@@ -1873,50 +1919,89 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
                       Verifikasi Sandi Room Saat Ini (Jika room sudah terdaftar)
                     </label>
-                    <input
-                      type="password"
-                      value={syncCurrentRoomPass}
-                      onChange={(e) => setSyncCurrentRoomPass(e.target.value)}
-                      placeholder="Masukkan sandi room saat ini..."
-                      className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm text-slate-900 dark:text-slate-100"
-                    />
+                    <div className="relative">
+                      <input
+                        type={showSyncCurrentRoomPass ? 'text' : 'password'}
+                        value={syncCurrentRoomPass}
+                        onChange={(e) => setSyncCurrentRoomPass(e.target.value)}
+                        placeholder="Masukkan sandi room saat ini..."
+                        className="w-full pl-3 pr-10 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm text-slate-900 dark:text-slate-100"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowSyncCurrentRoomPass((v) => !v)}
+                        aria-label={
+                          showSyncCurrentRoomPass
+                            ? 'Sembunyikan sandi room saat ini'
+                            : 'Lihat sandi room saat ini'
+                        }
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer p-0.5"
+                      >
+                        {showSyncCurrentRoomPass ? (
+                          <EyeOff className="w-4 h-4" />
+                        ) : (
+                          <Eye className="w-4 h-4" />
+                        )}
+                      </button>
+                    </div>
                   </div>
                 )}
               </div>
 
-              {/* Daftar Email Google Terdaftar */}
+              {/* Daftar Email Google Terdaftar (Khusus Role Admin) */}
               <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-3.5 space-y-3 bg-slate-50/70 dark:bg-slate-950/60">
                 <div>
                   <p className="text-xs font-bold text-slate-800 dark:text-slate-100">
-                    Daftar Email Google Lain yang Diizinkan (HP Pemilik / Admin / Kasir)
+                    Daftar Email Google Lain yang Diizinkan (Role Admin)
                   </p>
                   <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                    Tambahkan email Google perangkat lain agar bisa membuka &amp; menyinkronkan data toko ini setelah memasukkan Sandi Khusus Room.
+                    Email yang ditambahkan otomatis masuk ke role Admin dan menyinkronkan data toko. Role Pemilik khusus milik Developer sehingga tidak dapat ditambahkan ke email lain.
                   </p>
                 </div>
 
-                <div className="flex flex-col sm:flex-row gap-2">
+                <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
                   <input
                     type="email"
                     value={syncNewEmail}
                     onChange={(e) => setSyncNewEmail(e.target.value)}
                     placeholder="Email Google lain (mis. kasir.toko@gmail.com)"
-                    className="flex-1 px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs text-slate-900 dark:text-slate-100"
+                    className="sm:col-span-4 px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs text-slate-900 dark:text-slate-100"
                   />
+                  <div
+                    className="sm:col-span-2 px-2.5 py-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-900/70 text-xs font-semibold text-teal-800 dark:text-teal-300 flex items-center"
+                    title="Role Pemilik khusus milik Developer dan tidak dapat diberikan ke email lain"
+                  >
+                    Role: Admin
+                  </div>
+                  <select
+                    aria-label="Pilih Akun Admin Spesifik (Opsional)"
+                    value={syncNewEmailUserId}
+                    onChange={(e) => setSyncNewEmailUserId(e.target.value)}
+                    className="sm:col-span-3 px-2.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs text-slate-900 dark:text-slate-100"
+                  >
+                    <option value="">Akun Admin Otomatis</option>
+                    {allUsers
+                      .filter((u) => u.isActive && u.role === 'ADMIN')
+                      .map((u) => (
+                        <option key={u.id} value={u.id}>
+                          {u.fullName} (@{u.username})
+                        </option>
+                      ))}
+                  </select>
                   <input
                     type="text"
                     value={syncNewEmailLabel}
                     onChange={(e) => setSyncNewEmailLabel(e.target.value)}
                     placeholder="Label (mis. HP Kasir 1)"
-                    className="sm:w-44 px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs text-slate-900 dark:text-slate-100"
+                    className="sm:col-span-2 px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs text-slate-900 dark:text-slate-100"
                   />
                   <button
                     type="button"
                     onClick={handleAddAllowedGoogleEmail}
-                    className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg border border-teal-600 text-teal-700 dark:text-teal-400 hover:bg-teal-50 dark:hover:bg-teal-950/40 text-xs font-semibold cursor-pointer whitespace-nowrap"
+                    className="sm:col-span-1 inline-flex items-center justify-center gap-1 px-2.5 py-2 rounded-lg border border-teal-600 text-teal-700 dark:text-teal-400 hover:bg-teal-50 dark:hover:bg-teal-950/40 text-xs font-semibold cursor-pointer whitespace-nowrap"
                   >
                     <Plus className="w-3.5 h-3.5" />
-                    <span>Tambah Email</span>
+                    <span className="sm:hidden lg:inline">Tambah</span>
                   </button>
                 </div>
 
@@ -1925,42 +2010,80 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     (e) => normalizeSyncEmail(e.email) !== normalizeSyncEmail(syncOwnerEmail)
                   ).length === 0 ? (
                     <p className="px-3 py-2.5 text-xs text-slate-500 dark:text-slate-400">
-                      Belum ada email tambahan selain Pemilik Utama.
+                      Belum ada email tambahan selain Pemilik Utama (Developer).
                     </p>
                   ) : (
                     syncAllowedEmails
                       .filter(
                         (e) => normalizeSyncEmail(e.email) !== normalizeSyncEmail(syncOwnerEmail)
                       )
-                      .map((entry) => (
-                        <div
-                          key={entry.email}
-                          className="flex items-center justify-between gap-2 px-3 py-2 text-xs"
-                        >
-                          <div className="min-w-0">
-                            <p className="font-semibold text-slate-800 dark:text-slate-100 truncate">
-                              {entry.email}
-                            </p>
-                            {entry.label && (
-                              <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                                {entry.label}
-                              </p>
-                            )}
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setSyncAllowedEmails((prev) =>
-                                prev.filter((item) => item.email !== entry.email)
-                              )
-                            }
-                            className="inline-flex items-center gap-1 px-2 py-1 rounded text-red-600 hover:bg-red-50 dark:hover:bg-red-950/50 text-[11px] font-semibold cursor-pointer shrink-0"
+                      .map((entry) => {
+                        const matchingAdminAccounts = allUsers.filter(
+                          (u) => u.isActive && u.role === 'ADMIN'
+                        );
+                        return (
+                          <div
+                            key={entry.email}
+                            className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 px-3 py-2.5 text-xs"
                           >
-                            <Trash2 className="w-3.5 h-3.5" />
-                            <span>Cabut Akses</span>
-                          </button>
-                        </div>
-                      ))
+                            <div className="min-w-0">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <p className="font-semibold text-slate-800 dark:text-slate-100 truncate">
+                                  {entry.email}
+                                </p>
+                                <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-teal-100 text-teal-800 dark:bg-teal-950/70 dark:text-teal-300">
+                                  Admin
+                                </span>
+                              </div>
+                              {entry.label && (
+                                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                                  {entry.label}
+                                </p>
+                              )}
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                              {(matchingAdminAccounts.length > 1 || Boolean(entry.userId)) && (
+                                <select
+                                  aria-label={`Pilih akun Admin untuk ${entry.email}`}
+                                  value={entry.userId || ''}
+                                  onChange={(e) => {
+                                    const nextUid = e.target.value || undefined;
+                                    setSyncAllowedEmails((prev) =>
+                                      prev.map((item) =>
+                                        item.email === entry.email
+                                          ? { ...item, role: 'ADMIN', userId: nextUid }
+                                          : item
+                                      )
+                                    );
+                                  }}
+                                  className="px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-[11px] text-slate-800 dark:text-slate-100"
+                                >
+                                  <option value="">Akun Admin Utama</option>
+                                  {matchingAdminAccounts.map((u) => (
+                                    <option key={u.id} value={u.id}>
+                                      {u.fullName}
+                                    </option>
+                                  ))}
+                                </select>
+                              )}
+
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setSyncAllowedEmails((prev) =>
+                                    prev.filter((item) => item.email !== entry.email)
+                                  )
+                                }
+                                className="inline-flex items-center gap-1 px-2 py-1 rounded text-red-600 hover:bg-red-50 dark:hover:bg-red-950/50 text-[11px] font-semibold cursor-pointer shrink-0"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                                <span>Cabut Akses</span>
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })
                   )}
                 </div>
               </div>
@@ -3899,16 +4022,26 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
                 Password Lama
               </label>
-              <input
-                type="password"
-                value={oldPass}
-                onChange={(e) => {
-                  setOldPass(e.target.value);
-                  setPassStatus(null);
-                }}
-                required
-                className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm text-slate-900 dark:text-slate-100"
-              />
+              <div className="relative">
+                <input
+                  type={showOldPass ? 'text' : 'password'}
+                  value={oldPass}
+                  onChange={(e) => {
+                    setOldPass(e.target.value);
+                    setPassStatus(null);
+                  }}
+                  required
+                  className="w-full pl-3 pr-10 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm text-slate-900 dark:text-slate-100"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowOldPass((v) => !v)}
+                  aria-label={showOldPass ? 'Sembunyikan password lama' : 'Lihat password lama'}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer p-0.5"
+                >
+                  {showOldPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                </button>
+              </div>
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -3916,33 +4049,57 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
                   Password Baru
                 </label>
-                <input
-                  type="password"
-                  value={newPass}
-                  onChange={(e) => {
-                    setNewPass(e.target.value);
-                    setPassStatus(null);
-                  }}
-                  required
-                  minLength={4}
-                  className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm text-slate-900 dark:text-slate-100"
-                />
+                <div className="relative">
+                  <input
+                    type={showNewPass ? 'text' : 'password'}
+                    value={newPass}
+                    onChange={(e) => {
+                      setNewPass(e.target.value);
+                      setPassStatus(null);
+                    }}
+                    required
+                    minLength={4}
+                    className="w-full pl-3 pr-10 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm text-slate-900 dark:text-slate-100"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowNewPass((v) => !v)}
+                    aria-label={showNewPass ? 'Sembunyikan password baru' : 'Lihat password baru'}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer p-0.5"
+                  >
+                    {showNewPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
               </div>
               <div>
                 <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
                   Konfirmasi Password Baru
                 </label>
-                <input
-                  type="password"
-                  value={confirmPass}
-                  onChange={(e) => {
-                    setConfirmPass(e.target.value);
-                    setPassStatus(null);
-                  }}
-                  required
-                  minLength={4}
-                  className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm text-slate-900 dark:text-slate-100"
-                />
+                <div className="relative">
+                  <input
+                    type={showConfirmPass ? 'text' : 'password'}
+                    value={confirmPass}
+                    onChange={(e) => {
+                      setConfirmPass(e.target.value);
+                      setPassStatus(null);
+                    }}
+                    required
+                    minLength={4}
+                    className="w-full pl-3 pr-10 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm text-slate-900 dark:text-slate-100"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowConfirmPass((v) => !v)}
+                    aria-label={
+                      showConfirmPass
+                        ? 'Sembunyikan konfirmasi password'
+                        : 'Lihat konfirmasi password'
+                    }
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer p-0.5"
+                  >
+                    {showConfirmPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
               </div>
             </div>
           </div>

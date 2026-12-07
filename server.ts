@@ -1260,6 +1260,8 @@ async function startServer() {
   // =========================================================================
   interface StoredRoomAllowedEmail {
     email: string;
+    role: 'PEMILIK' | 'ADMIN';
+    userId?: string;
     label?: string;
     addedAt: number;
   }
@@ -1350,11 +1352,25 @@ async function startServer() {
       return false;
     }
   };
-  const isEmailAuthorizedLocal = (meta: StoredRoomMeta, email: string): boolean => {
+  const getEmailAccessLocal = (
+    meta: StoredRoomMeta,
+    email: string
+  ): { role: 'PEMILIK' | 'ADMIN'; userId?: string } | null => {
     const norm = normalizeEmailLocal(email);
-    if (!norm) return false;
-    if (norm === normalizeEmailLocal(meta.ownerEmail)) return true;
-    return meta.allowedEmails.some((e) => normalizeEmailLocal(e.email) === norm);
+    if (!norm) return null;
+    if (norm === normalizeEmailLocal(meta.ownerEmail)) {
+      return { role: 'PEMILIK' };
+    }
+    const entry = meta.allowedEmails.find((e) => normalizeEmailLocal(e.email) === norm);
+    if (!entry) return null;
+    // Role PEMILIK is strictly reserved for the primary ownerEmail (Developer); invited emails are always ADMIN.
+    return {
+      role: 'ADMIN',
+      ...(entry.userId ? { userId: entry.userId } : {}),
+    };
+  };
+  const isEmailAuthorizedLocal = (meta: StoredRoomMeta, email: string): boolean => {
+    return getEmailAccessLocal(meta, email) !== null;
   };
   const signRoomTokenLocal = (meta: StoredRoomMeta, email: string): string => {
     const payload = Buffer.from(
@@ -1413,15 +1429,27 @@ async function startServer() {
       return null;
     }
   };
-  const toSafeMetaLocal = (meta: StoredRoomMeta) => ({
-    roomCode: meta.roomCode,
-    ownerEmail: meta.ownerEmail,
-    allowedEmails: meta.allowedEmails,
-    enabled: meta.enabled,
-    revision: meta.revision,
-    updatedAt: meta.updatedAt,
-    updatedByEmail: meta.updatedByEmail,
-  });
+  const toSafeMetaLocal = (meta: StoredRoomMeta) => {
+    const ownerNorm = normalizeEmailLocal(meta.ownerEmail);
+    return {
+      roomCode: meta.roomCode,
+      ownerEmail: meta.ownerEmail,
+      allowedEmails: meta.allowedEmails.map((entry) => ({
+        email: entry.email,
+        role:
+          normalizeEmailLocal(entry.email) === ownerNorm
+            ? ('PEMILIK' as const)
+            : ('ADMIN' as const),
+        ...(entry.userId ? { userId: entry.userId } : {}),
+        ...(entry.label ? { label: entry.label } : {}),
+        addedAt: entry.addedAt,
+      })),
+      enabled: meta.enabled,
+      revision: meta.revision,
+      updatedAt: meta.updatedAt,
+      updatedByEmail: meta.updatedByEmail,
+    };
+  };
 
   app.get('/api/room-sync/status', (_req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
@@ -1448,6 +1476,7 @@ async function startServer() {
     const existing = existingBundle?.meta;
     const now = Date.now();
 
+    let actorEmail = ownerEmail;
     if (!existing) {
       if (roomPassword.length < 6) {
         res.status(400).json({
@@ -1458,7 +1487,11 @@ async function startServer() {
       }
     } else {
       const verifiedEmail = verifyRoomTokenLocal(existing, req.headers.authorization);
-      const bearerIsOwner = verifiedEmail === normalizeEmailLocal(existing.ownerEmail);
+      const verifiedAccess = verifiedEmail ? getEmailAccessLocal(existing, verifiedEmail) : null;
+      const bearerIsOwner =
+        verifiedEmail !== null &&
+        verifiedEmail === normalizeEmailLocal(existing.ownerEmail) &&
+        verifiedAccess?.role === 'PEMILIK';
       const passwordMatches =
         currentRoomPassword.length > 0 &&
         verifyRoomPasswordLocal(currentRoomPassword, existing.passwordHash);
@@ -1466,9 +1499,12 @@ async function startServer() {
         res.status(403).json({
           ok: false,
           error:
-            'Room ini sudah terdaftar. Hanya Pemilik/Admin room atau pemegang sandi room saat ini yang boleh mengubahnya.',
+            'Room ini sudah terdaftar. Hanya Email Pemilik Utama (Developer) atau pemegang sandi room saat ini yang boleh mengubahnya.',
         });
         return;
+      }
+      if (verifiedEmail) {
+        actorEmail = verifiedEmail;
       }
     }
 
@@ -1479,15 +1515,28 @@ async function startServer() {
 
     const rawAllowed = Array.isArray(raw.allowedEmails) ? raw.allowedEmails : [];
     const dedupedMap = new Map<string, StoredRoomAllowedEmail>();
-    dedupedMap.set(ownerEmail, { email: ownerEmail, label: 'Pemilik Utama', addedAt: now });
+    dedupedMap.set(ownerEmail, {
+      email: ownerEmail,
+      role: 'PEMILIK',
+      label: 'Pemilik Utama (Developer)',
+      addedAt: now,
+    });
     for (const item of rawAllowed.slice(0, 50)) {
       if (!item || typeof item !== 'object') continue;
       const obj = item as Record<string, unknown>;
       const em = normalizeEmailLocal(obj.email);
       if (!isValidEmailLocal(em) || em === ownerEmail) continue;
       const prevEntry = existing?.allowedEmails.find((e) => normalizeEmailLocal(e.email) === em);
+      // Role PEMILIK is reserved exclusively for ownerEmail (Developer); additional emails are strictly ADMIN.
+      const assignedRole: 'ADMIN' = 'ADMIN';
+      const userId =
+        typeof obj.userId === 'string' && obj.userId.trim()
+          ? obj.userId.trim().slice(0, 64)
+          : undefined;
       dedupedMap.set(em, {
         email: em,
+        role: assignedRole,
+        ...(userId ? { userId } : {}),
         ...(typeof obj.label === 'string' && obj.label.trim()
           ? { label: obj.label.trim().slice(0, 40) }
           : prevEntry?.label
@@ -1497,12 +1546,17 @@ async function startServer() {
       });
     }
     const nextAllowed = Array.from(dedupedMap.values());
-    const removedAnyEmail = existing
-      ? existing.allowedEmails.some(
-          (oldEntry) => !nextAllowed.some((n) => n.email === normalizeEmailLocal(oldEntry.email))
-        )
+    const accessChangedAnyEmail = existing
+      ? existing.allowedEmails.some((oldEntry) => {
+          const oldNorm = normalizeEmailLocal(oldEntry.email);
+          const nextEntry = nextAllowed.find((n) => n.email === oldNorm);
+          if (!nextEntry) return true;
+          const oldRole =
+            oldNorm === normalizeEmailLocal(existing.ownerEmail) ? 'PEMILIK' : oldEntry.role;
+          return nextEntry.role !== oldRole || (nextEntry.userId || '') !== (oldEntry.userId || '');
+        })
       : false;
-    const shouldRotateAuthVersion = Boolean(roomPassword) || removedAnyEmail || !enabled;
+    const shouldRotateAuthVersion = Boolean(roomPassword) || accessChangedAnyEmail || !enabled;
 
     const candidateState =
       raw.rootState &&
@@ -1540,14 +1594,14 @@ async function startServer() {
       enabled,
       revision: nextRevision,
       updatedAt: now,
-      updatedByEmail: ownerEmail,
+      updatedByEmail: actorEmail,
     };
 
     const nextStateBlob: StoredRoomStateBlob | null = candidateState
       ? {
           revision: nextRevision,
           updatedAt: now,
-          updatedByEmail: ownerEmail,
+          updatedByEmail: actorEmail,
           rootState: candidateState,
         }
       : existingBundle?.state || null;
@@ -1555,7 +1609,7 @@ async function startServer() {
     roomDiskStore.set(roomCode, { meta: nextMeta, state: nextStateBlob });
     persistRoomStoreToDisk();
 
-    const token = signRoomTokenLocal(nextMeta, ownerEmail);
+    const token = signRoomTokenLocal(nextMeta, actorEmail);
     res.json({ ok: true, token, meta: toSafeMetaLocal(nextMeta), kvSaved: true });
   });
 
@@ -1588,7 +1642,8 @@ async function startServer() {
       });
       return;
     }
-    if (!isEmailAuthorizedLocal(meta, email)) {
+    const access = getEmailAccessLocal(meta, email);
+    if (!access) {
       res.status(403).json({
         ok: false,
         error: `Email ${email} belum didaftarkan di room ini. Hubungi Pemilik / Admin.`,
@@ -1598,7 +1653,7 @@ async function startServer() {
     if (!verifyRoomPasswordLocal(roomPassword, meta.passwordHash)) {
       res.status(401).json({
         ok: false,
-        error: 'Sandi khusus room salah. Minta sandi terbaru dari Admin.',
+        error: 'Sandi khusus room salah. Minta sandi terbaru dari Pemilik / Admin.',
       });
       return;
     }
@@ -1607,6 +1662,8 @@ async function startServer() {
     res.json({
       ok: true,
       token,
+      assignedRole: access.role,
+      ...(access.userId ? { assignedUserId: access.userId } : {}),
       meta: toSafeMetaLocal(meta),
       rootState: bundle.state?.rootState || null,
     });

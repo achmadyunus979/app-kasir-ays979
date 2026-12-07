@@ -283,8 +283,8 @@ export const DeveloperConsoleView: React.FC<DeveloperConsoleViewProps> = ({
                     `Room "${roomSync.roomMeta.roomCode}" active (${roomSync.roomMeta.allowedEmails.length} registered Google emails · Primary Owner: ${roomSync.roomMeta.ownerEmail}).`
                   )
                 : t(
-                    'Tambahkan email Google perangkat lain (Pemilik, Admin, Kasir) dan buat Sandi Khusus Room agar data tersinkron real-time.',
-                    'Authorize other Google emails (Owner, Admin, Cashier) and set a Room Password to sync workspace data in real-time.'
+                    'Tambahkan email Google perangkat lain (khusus role Admin / Kasir; Pemilik khusus Developer) dan buat Sandi Khusus Room agar data tersinkron real-time.',
+                    'Authorize other Google emails (Admin / Cashier role only; Owner is exclusive to Developer) and set a Room Password to sync workspace data in real-time.'
                   )}
             </p>
           </div>

@@ -65,7 +65,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
   const [error, setError] = useState<string | null>(null);
 
   // Room gate fields
-  const [roomCode, setRoomCode] = useState(roomSync?.roomLink?.roomCode || 'toko-ayspos');
+  const [roomCode, setRoomCode] = useState(roomSync?.roomLink?.roomCode || '');
   const [googleEmail, setGoogleEmail] = useState(roomSync?.roomLink?.email || '');
   const [roomPassword, setRoomPassword] = useState('');
   const [showRoomPass, setShowRoomPass] = useState(false);
@@ -112,6 +112,10 @@ export const LoginView: React.FC<LoginViewProps> = ({
   const handleRoomUnlockSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!onUnlockRoom) return;
+    if (!roomCode.trim()) {
+      setRoomError(t('Masukkan Kode Room / Toko terlebih dahulu.', 'Please enter the Room / Store Code.'));
+      return;
+    }
     setRoomError(null);
     setRoomNotFound(false);
     const res = await onUnlockRoom(roomCode, googleEmail, roomPassword);
@@ -202,8 +206,8 @@ export const LoginView: React.FC<LoginViewProps> = ({
               </p>
               <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
                 {t(
-                  'Masukkan Kode Room, email Google yang sudah didaftarkan, dan Sandi Khusus Room dari Pemilik / Admin untuk menyinkronkan data toko.',
-                  'Enter the Room Code, registered Google email, and special Room Password from Owner / Admin to sync store data.'
+                  'Masukkan Kode Room, email Google yang sudah didaftarkan, dan Sandi Khusus Room dari Pemilik / Admin — Anda akan langsung masuk ke role terkait dan data toko langsung tersinkron.',
+                  'Enter the Room Code, registered Google email, and special Room Password from Owner / Admin — you will sign in directly into your assigned role with synced store data.'
                 )}
               </p>
             </div>
@@ -223,7 +227,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
                       setRoomError(null);
                     }}
                     required
-                    placeholder="toko-ayspos"
+                    placeholder={t('Tulis kode room / toko...', 'Enter room / store code...')}
                     className="w-full pl-10 pr-3.5 py-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-teal-600"
                   />
                 </div>

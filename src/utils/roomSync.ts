@@ -5,6 +5,8 @@ export const ROOM_LINK_STORAGE_KEY = 'ayspos_room_link_v1';
 
 export interface RoomAllowedEmailEntry {
   email: string;
+  role: User['role'];
+  userId?: string;
   label?: string;
   addedAt: number;
 }
@@ -24,6 +26,7 @@ export interface RoomLinkLocalInfo {
   email: string;
   enabled: boolean;
   ownerEmail?: string;
+  role?: User['role'];
 }
 
 export interface RoomSyncServerStatus {
@@ -66,6 +69,7 @@ export function loadLocalRoomLink(): RoomLinkLocalInfo | null {
       ...(typeof parsed.ownerEmail === 'string' && parsed.ownerEmail.trim()
         ? { ownerEmail: normalizeSyncEmail(parsed.ownerEmail) }
         : {}),
+      ...(parsed.role === 'PEMILIK' || parsed.role === 'ADMIN' ? { role: parsed.role } : {}),
     };
   } catch {
     return null;
@@ -85,6 +89,7 @@ export function saveLocalRoomLink(info: RoomLinkLocalInfo | null): void {
         email: normalizeSyncEmail(info.email),
         enabled: info.enabled,
         ...(info.ownerEmail ? { ownerEmail: normalizeSyncEmail(info.ownerEmail) } : {}),
+        ...(info.role ? { role: info.role } : {}),
       })
     );
   } catch {
@@ -275,7 +280,7 @@ export async function setupOrUpdateRoomSync(payload: {
   ownerEmail: string;
   roomPassword?: string;
   currentRoomPassword?: string;
-  allowedEmails: Array<{ email: string; label?: string }>;
+  allowedEmails: Array<{ email: string; role?: User['role']; userId?: string; label?: string }>;
   enabled: boolean;
   rootState?: MultiStoreRootState;
   token?: string | null;
@@ -305,6 +310,8 @@ export async function setupOrUpdateRoomSync(payload: {
           : {}),
         allowedEmails: payload.allowedEmails.map((entry) => ({
           email: normalizeSyncEmail(entry.email),
+          role: 'ADMIN' as const,
+          ...(entry.userId ? { userId: entry.userId.trim().slice(0, 64) } : {}),
           ...(entry.label ? { label: entry.label.trim().slice(0, 40) } : {}),
         })),
         enabled: payload.enabled,
@@ -343,6 +350,8 @@ export async function unlockRoomSync(payload: {
   error?: string;
   notFound?: boolean;
   token?: string;
+  assignedRole?: User['role'];
+  assignedUserId?: string;
   meta?: RoomSyncMeta;
   rootState?: MultiStoreRootState | null;
 }> {
@@ -361,6 +370,8 @@ export async function unlockRoomSync(payload: {
       error?: string;
       notFound?: boolean;
       token?: string;
+      assignedRole?: User['role'];
+      assignedUserId?: string;
       meta?: RoomSyncMeta;
       rootState?: MultiStoreRootState | null;
     };
@@ -374,6 +385,10 @@ export async function unlockRoomSync(payload: {
     return {
       ok: true,
       token: json.token,
+      assignedRole: json.assignedRole === 'PEMILIK' ? 'PEMILIK' : 'ADMIN',
+      ...(typeof json.assignedUserId === 'string' && json.assignedUserId
+        ? { assignedUserId: json.assignedUserId }
+        : {}),
       meta: json.meta,
       rootState: json.rootState || null,
     };

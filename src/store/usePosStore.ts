@@ -1267,15 +1267,26 @@ export function usePosStore() {
     roomCodeInput: string,
     emailInput: string,
     roomPassword: string
-  ): Promise<{ ok: boolean; error?: string; notFound?: boolean; meta?: RoomSyncMeta }> => {
+  ): Promise<{
+    ok: boolean;
+    error?: string;
+    notFound?: boolean;
+    meta?: RoomSyncMeta;
+    autoSignedInRole?: UserRole;
+  }> => {
     setRoomSyncBusy(true);
     try {
+      if (!roomCodeInput.trim()) {
+        return { ok: false, error: 'Kode Room / Toko wajib diisi.' };
+      }
       const code = sanitizeRoomCode(roomCodeInput);
       const email = normalizeSyncEmail(emailInput);
       const res = await unlockRoomSync({ roomCode: code, email, roomPassword });
       if (!res.ok || !res.token || !res.meta) {
         return { ok: false, error: res.error, notFound: res.notFound };
       }
+
+      const assignedRole: UserRole = res.assignedRole === 'PEMILIK' ? 'PEMILIK' : 'ADMIN';
 
       roomTokenRef.current = res.token;
       setRoomToken(res.token);
@@ -1289,11 +1300,13 @@ export function usePosStore() {
         email,
         enabled: res.meta.enabled,
         ownerEmail: res.meta.ownerEmail,
+        role: assignedRole,
       };
       saveLocalRoomLink(nextLink);
       setRoomLink(nextLink);
       setServerRoomLockRequired(res.meta.enabled);
 
+      let effectiveRoot = rootStateRef.current;
       if (res.rootState) {
         const normalizedRemote = normalizeIncomingRootState(
           res.rootState,
@@ -1305,16 +1318,74 @@ export function usePosStore() {
             rootStateRef.current.storesById[rootStateRef.current.activeStoreId] ||
               normalizedRemote.storesById[normalizedRemote.activeStoreId]
           );
-        const nextRoot = sameRoomResume
+        effectiveRoot = sameRoomResume
           ? mergeMultiStoreRootState(normalizedRemote, rootStateRef.current)
           : normalizedRemote;
-        isApplyingRemoteSyncRef.current = true;
-        dirtySincePushRef.current = false;
-        setRootState(nextRoot);
-        rootStateRef.current = nextRoot;
       }
 
-      return { ok: true, meta: res.meta };
+      // Automatically sign into the account matching the server-assigned role for this email
+      const matchedUser =
+        (res.assignedUserId
+          ? effectiveRoot.users.find(
+              (u) => u.id === res.assignedUserId && u.isActive && u.role === assignedRole
+            )
+          : undefined) ||
+        effectiveRoot.users.find((u) => u.isActive && u.role === assignedRole) ||
+        null;
+
+      const now = Date.now();
+      if (matchedUser) {
+        const targetStoreId =
+          matchedUser.role === 'PEMILIK'
+            ? effectiveRoot.activeStoreId
+            : matchedUser.storeId && effectiveRoot.storesById[matchedUser.storeId]
+            ? matchedUser.storeId
+            : effectiveRoot.storeOrder[0];
+
+        const updatedRoot: MultiStoreRootState = {
+          ...effectiveRoot,
+          activeStoreId: targetStoreId,
+          users: effectiveRoot.users.map((u) =>
+            u.id === matchedUser.id ? { ...u, lastLoginAt: now } : u
+          ),
+        };
+
+        isApplyingRemoteSyncRef.current = true;
+        dirtySincePushRef.current = false;
+        setRootState(updatedRoot);
+        rootStateRef.current = updatedRoot;
+
+        const targetWs = updatedRoot.storesById[targetStoreId];
+        const targetOutlet =
+          targetWs?.outlets.find((o) => o.id === matchedUser.outletId) ||
+          targetWs?.outlets.find((o) => o.isMain) ||
+          targetWs?.outlets[0];
+
+        setDeveloperUserId(null);
+        setCurrentUserId(matchedUser.id);
+        if (targetOutlet) setActiveOutletId(targetOutlet.id);
+        setCart([]);
+        setSelectedCustomerId(null);
+        setSelectedRewardId(null);
+        setOrderDiscount(0);
+        setApplyTax(Boolean(targetWs?.settings.taxEnabled));
+        setToast(
+          `Masuk sebagai ${matchedUser.fullName} (${
+            matchedUser.role === 'PEMILIK' ? 'Pemilik' : 'Admin'
+          }) · Data tersinkron`
+        );
+      } else if (res.rootState) {
+        isApplyingRemoteSyncRef.current = true;
+        dirtySincePushRef.current = false;
+        setRootState(effectiveRoot);
+        rootStateRef.current = effectiveRoot;
+      }
+
+      return {
+        ok: true,
+        meta: res.meta,
+        ...(matchedUser ? { autoSignedInRole: matchedUser.role } : {}),
+      };
     } finally {
       setRoomSyncBusy(false);
     }
@@ -1325,7 +1396,7 @@ export function usePosStore() {
     ownerEmail: string;
     roomPassword?: string;
     currentRoomPassword?: string;
-    allowedEmails: Array<{ email: string; label?: string }>;
+    allowedEmails: Array<{ email: string; role?: UserRole; userId?: string; label?: string }>;
     enabled: boolean;
   }): Promise<{ ok: boolean; error?: string; meta?: RoomSyncMeta; kvSaved?: boolean }> => {
     setRoomSyncBusy(true);
@@ -1349,11 +1420,21 @@ export function usePosStore() {
       setRoomLastSyncAt(Date.now());
       setRoomSyncError(null);
 
+      const currentEmail = normalizeSyncEmail(
+        roomLinkRef.current?.email || payload.ownerEmail
+      );
+      const matchedRole =
+        currentEmail === normalizeSyncEmail(res.meta.ownerEmail)
+          ? ('PEMILIK' as const)
+          : res.meta.allowedEmails.find((e) => normalizeSyncEmail(e.email) === currentEmail)
+              ?.role || ('ADMIN' as const);
+
       const nextLink: RoomLinkLocalInfo = {
         roomCode: res.meta.roomCode,
-        email: normalizeSyncEmail(payload.ownerEmail),
+        email: currentEmail,
         enabled: res.meta.enabled,
         ownerEmail: res.meta.ownerEmail,
+        role: matchedRole,
       };
       saveLocalRoomLink(nextLink);
       setRoomLink(nextLink);

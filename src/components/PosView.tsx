@@ -9,6 +9,7 @@ import {
   Coffee,
   Copy,
   Eye,
+  EyeOff,
   FileDown,
   Globe,
   History,
@@ -218,6 +219,7 @@ export const PosView: React.FC<PosViewProps> = ({
   const [isFullVoid, setIsFullVoid] = useState(true);
   const [voidReason, setVoidReason] = useState('');
   const [adminPass, setAdminPass] = useState('');
+  const [showAdminPass, setShowAdminPass] = useState(false);
   const [voidMsg, setVoidMsg] = useState<string | null>(null);
 
   const debtTransactions = useMemo(
@@ -1691,13 +1693,23 @@ export const PosView: React.FC<PosViewProps> = ({
                   className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm"
                 />
                 {currentUser.role !== 'ADMIN' && currentUser.role !== 'PEMILIK' ? (
-                  <input
-                    type="password"
-                    value={adminPass}
-                    onChange={(e) => setAdminPass(e.target.value)}
-                    placeholder="Masukkan Password Otorisasi Admin"
-                    className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm"
-                  />
+                  <div className="relative">
+                    <input
+                      type={showAdminPass ? 'text' : 'password'}
+                      value={adminPass}
+                      onChange={(e) => setAdminPass(e.target.value)}
+                      placeholder="Masukkan Password Otorisasi Admin"
+                      className="w-full pl-3 pr-10 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowAdminPass((v) => !v)}
+                      aria-label={showAdminPass ? 'Sembunyikan password' : 'Lihat password'}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer p-0.5"
+                    >
+                      {showAdminPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
                 ) : (
                   <p className="text-xs text-emerald-600 font-medium">
                     Terotorisasi langsung sebagai {currentUser.role} ({currentUser.fullName})
